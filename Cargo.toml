@@ -1,0 +1,23 @@
+[package]
+name = "axum-template"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "=0.8.9"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread"] }
+memory-serve = "=2.4.0"
+anyhow = "=1.0.105"
+toasty = { version = "=0.11.0", features = ["sqlite"] }
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
+
+[build-dependencies]
+memory-serve = "=2.4.0"
+
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

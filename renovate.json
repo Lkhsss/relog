@@ -1,0 +1,29 @@
+{
+    "dependencyDashboard": {
+        "enabled": true
+    },
+    "timezone": "Asia/Shanghai",
+    "packageRules": [
+        {
+            "matchManagers": [
+                "cargo"
+            ],
+            "matchUpdateTypes": [
+                "major",
+                "minor",
+                "patch",
+                "pin",
+                "digest",
+                "pinDigest",
+                "lockFileMaintenance",
+                "rollback",
+                "replacement"
+            ],
+            "groupName": "Rust依赖升级",
+            "automerge": false,
+            "schedule": [
+                "at any time"
+            ]
+        }
+    ]
+}
