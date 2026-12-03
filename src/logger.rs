@@ -5,7 +5,8 @@ use crate::constant;
 
 pub fn init() {
     let filter = EnvFilter::new(format!(
-        "none,axum_database_template={}",
+        "none,{}={}",
+        env!("CARGO_PKG_NAME"),
         constant::LOG_LEVEL
     ));
 
