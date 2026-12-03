@@ -17,6 +17,7 @@ use crate::{
 pub mod constant;
 pub mod database;
 pub mod error;
+pub mod handler;
 pub mod logger;
 pub mod model;
 pub mod router;

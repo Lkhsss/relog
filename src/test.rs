@@ -320,9 +320,10 @@ mod database {
         let warning =
             SyslogMessage::parse("<132>1 2024-01-01T10:00:00Z host-a app-a - - - first message")
                 .expect("warning 报文应能解析");
-        let error =
-            SyslogMessage::parse("<131>1 2024-01-01T11:00:00Z host-b app-b 123 ID9 - second message")
-                .expect("error 报文应能解析");
+        let error = SyslogMessage::parse(
+            "<131>1 2024-01-01T11:00:00Z host-b app-b 123 ID9 - second message",
+        )
+        .expect("error 报文应能解析");
 
         database
             .insert_log("10.0.0.1:1000", &warning)
@@ -339,7 +340,7 @@ mod database {
         let logs = query(
             &database,
             &LogFilter {
-                severity: Some(4),
+                severity: vec![4],
                 ..LogFilter::default()
             },
         );
@@ -349,7 +350,7 @@ mod database {
         let logs = query(
             &database,
             &LogFilter {
-                hostname: Some("host-b".to_owned()),
+                hostname: vec!["host-b".to_owned()],
                 ..LogFilter::default()
             },
         );
@@ -359,7 +360,7 @@ mod database {
         let logs = query(
             &database,
             &LogFilter {
-                facility: Some(16),
+                facility: vec![16],
                 ..LogFilter::default()
             },
         );
@@ -368,7 +369,7 @@ mod database {
         let logs = query(
             &database,
             &LogFilter {
-                format: Some("rfc5424".to_owned()),
+                format: vec!["rfc5424".to_owned()],
                 ..LogFilter::default()
             },
         );
@@ -377,7 +378,7 @@ mod database {
         let logs = query(
             &database,
             &LogFilter {
-                format: Some("raw".to_owned()),
+                format: vec!["raw".to_owned()],
                 ..LogFilter::default()
             },
         );
@@ -387,7 +388,7 @@ mod database {
         let logs = query(
             &database,
             &LogFilter {
-                version: Some(1),
+                version: vec![1],
                 ..LogFilter::default()
             },
         );
@@ -396,7 +397,7 @@ mod database {
         let logs = query(
             &database,
             &LogFilter {
-                app_name: Some("app-b".to_owned()),
+                app_name: vec!["app-b".to_owned()],
                 ..LogFilter::default()
             },
         );
@@ -406,7 +407,7 @@ mod database {
         let logs = query(
             &database,
             &LogFilter {
-                process_id: Some("123".to_owned()),
+                process_id: vec!["123".to_owned()],
                 ..LogFilter::default()
             },
         );
@@ -416,7 +417,7 @@ mod database {
         let logs = query(
             &database,
             &LogFilter {
-                message_id: Some("ID9".to_owned()),
+                message_id: vec!["ID9".to_owned()],
                 ..LogFilter::default()
             },
         );
@@ -425,7 +426,7 @@ mod database {
         let logs = query(
             &database,
             &LogFilter {
-                peer: Some("10.0.0.1".to_owned()),
+                peer: vec!["10.0.0.1".to_owned()],
                 ..LogFilter::default()
             },
         );
@@ -471,20 +472,78 @@ mod database {
         let logs = query(
             &database,
             &LogFilter {
-                severity: Some(3),
-                hostname: Some("host-b".to_owned()),
+                severity: vec![3],
+                hostname: vec!["host-b".to_owned()],
                 ..LogFilter::default()
             },
         );
         assert_eq!(logs.len(), 1);
 
+        let logs = query(
+            &database,
+            &LogFilter {
+                severity: vec![3, 4],
+                ..LogFilter::default()
+            },
+        );
+        assert_eq!(logs.len(), 2);
+
+        let logs = query(
+            &database,
+            &LogFilter {
+                hostname: vec!["host-a".to_owned(), "host-b".to_owned()],
+                ..LogFilter::default()
+            },
+        );
+        assert_eq!(logs.len(), 2);
+
+        let logs = query(
+            &database,
+            &LogFilter {
+                format: vec!["rfc5424".to_owned(), "raw".to_owned()],
+                ..LogFilter::default()
+            },
+        );
+        assert_eq!(logs.len(), 3);
+
+        let logs = query(
+            &database,
+            &LogFilter {
+                severity: vec![3, 4],
+                hostname: vec!["host-a".to_owned()],
+                ..LogFilter::default()
+            },
+        );
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].severity, Some(4));
+
+        let logs = query(
+            &database,
+            &LogFilter {
+                severity: vec![3],
+                hostname: vec!["host-a".to_owned()],
+                ..LogFilter::default()
+            },
+        );
+        assert!(logs.is_empty());
+
+        let logs = query(
+            &database,
+            &LogFilter {
+                severity: vec![3, 4],
+                keyword: Some("message".to_owned()),
+                ..LogFilter::default()
+            },
+        );
+        assert_eq!(logs.len(), 2);
+
         let count = database
             .count_logs_filtered(&LogFilter {
-                severity: Some(4),
+                severity: vec![3, 4],
                 ..LogFilter::default()
             })
-            .expect("应能按条件统计");
-        assert_eq!(count, 1);
+            .expect("应能按多选条件统计");
+        assert_eq!(count, 2);
 
         drop(database);
         let _ = std::fs::remove_file(&path);

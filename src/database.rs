@@ -66,28 +66,29 @@ pub struct LogRecord {
 }
 /// 日志查询筛选条件。
 ///
+/// 同一字段内的多个值之间是 OR 关系，不同字段之间是 AND 关系。
 /// 文本字段使用大小写不敏感的包含匹配；`keyword` 会同时搜索正文、格式、
 /// 时间戳、主机名、应用名、进程号、消息 ID、结构化数据和来源地址。
 #[derive(Debug, Clone, Default)]
 pub struct LogFilter {
-    /// 严重级别（0~7）。
-    pub severity: Option<u8>,
-    /// 设施（0~23）。
-    pub facility: Option<u8>,
-    /// 报文格式：`rfc5424`、`rfc3164` 或 `raw`。
-    pub format: Option<String>,
-    /// 主机名。
-    pub hostname: Option<String>,
-    /// 应用名。
-    pub app_name: Option<String>,
-    /// 进程号。
-    pub process_id: Option<String>,
-    /// 消息 ID。
-    pub message_id: Option<String>,
-    /// 来源地址。
-    pub peer: Option<String>,
-    /// RFC 5424 VERSION。
-    pub version: Option<u16>,
+    /// 严重级别（0~7），多选。
+    pub severity: Vec<u8>,
+    /// 设施（0~23），多选。
+    pub facility: Vec<u8>,
+    /// 报文格式：`rfc5424`、`rfc3164` 或 `raw`，多选。
+    pub format: Vec<String>,
+    /// 主机名，多选。
+    pub hostname: Vec<String>,
+    /// 应用名，多选。
+    pub app_name: Vec<String>,
+    /// 进程号，多选。
+    pub process_id: Vec<String>,
+    /// 消息 ID，多选。
+    pub message_id: Vec<String>,
+    /// 来源地址，多选。
+    pub peer: Vec<String>,
+    /// RFC 5424 VERSION，多选。
+    pub version: Vec<u16>,
     /// 全文关键字。
     pub keyword: Option<String>,
     /// 入库时间下界（含），如 `2026-12-01 00:00:00`。
@@ -306,40 +307,34 @@ fn normalize_limit(limit: u32) -> u32 {
     }
 }
 
+/// 动态 SQL 参数集合。
+type SqlParameters = Vec<Box<dyn ToSql>>;
+
 /// 生成日志查询的 WHERE 子句与绑定参数。
-fn build_filter_clause(filter: &LogFilter) -> (String, Vec<Box<dyn ToSql>>) {
+fn build_filter_clause(filter: &LogFilter) -> (String, SqlParameters) {
     let mut conditions = Vec::new();
-    let mut params: Vec<Box<dyn ToSql>> = Vec::new();
+    let mut params: SqlParameters = Vec::new();
 
-    if let Some(severity) = filter.severity {
-        conditions.push("severity = ?".to_owned());
-        params.push(Box::new(severity));
-    }
-    if let Some(facility) = filter.facility {
-        conditions.push("facility = ?".to_owned());
-        params.push(Box::new(facility));
-    }
-    if let Some(format) = &filter.format {
-        conditions.push("format = ?".to_owned());
-        params.push(Box::new(format.clone()));
-    }
-    if let Some(version) = filter.version {
-        conditions.push("version = ?".to_owned());
-        params.push(Box::new(version));
-    }
+    push_in_filter(&mut conditions, &mut params, "severity", &filter.severity);
+    push_in_filter(&mut conditions, &mut params, "facility", &filter.facility);
+    push_in_filter(&mut conditions, &mut params, "format", &filter.format);
+    push_in_filter(&mut conditions, &mut params, "version", &filter.version);
 
-    for (column, value) in [
-        ("hostname", &filter.hostname),
-        ("app_name", &filter.app_name),
-        ("process_id", &filter.process_id),
-        ("message_id", &filter.message_id),
-        ("peer", &filter.peer),
-    ] {
-        if let Some(value) = value {
-            conditions.push(format!("{column} ILIKE ?"));
-            params.push(Box::new(format!("%{value}%")));
-        }
-    }
+    push_text_filter(&mut conditions, &mut params, "hostname", &filter.hostname);
+    push_text_filter(&mut conditions, &mut params, "app_name", &filter.app_name);
+    push_text_filter(
+        &mut conditions,
+        &mut params,
+        "process_id",
+        &filter.process_id,
+    );
+    push_text_filter(
+        &mut conditions,
+        &mut params,
+        "message_id",
+        &filter.message_id,
+    );
+    push_text_filter(&mut conditions, &mut params, "peer", &filter.peer);
 
     if let Some(keyword) = &filter.keyword {
         let pattern = format!("%{keyword}%");
@@ -370,6 +365,47 @@ fn build_filter_clause(filter: &LogFilter) -> (String, Vec<Box<dyn ToSql>>) {
     };
 
     (where_clause, params)
+}
+
+/// 追加 `column IN (...)` 条件，同一字段内为 OR 关系。
+fn push_in_filter<T>(
+    conditions: &mut Vec<String>,
+    params: &mut SqlParameters,
+    column: &str,
+    values: &[T],
+) where
+    T: ToSql + Clone + 'static,
+{
+    if values.is_empty() {
+        return;
+    }
+
+    let placeholders = vec!["?"; values.len()].join(", ");
+    conditions.push(format!("{column} IN ({placeholders})"));
+    for value in values {
+        params.push(Box::new(value.clone()));
+    }
+}
+
+/// 追加同一列的多个包含匹配条件，同一字段内为 OR 关系。
+fn push_text_filter(
+    conditions: &mut Vec<String>,
+    params: &mut SqlParameters,
+    column: &str,
+    values: &[String],
+) {
+    if values.is_empty() {
+        return;
+    }
+
+    let mut clauses = Vec::new();
+    for _ in values {
+        clauses.push(format!("{column} ILIKE ?"));
+    }
+    conditions.push(format!("({})", clauses.join(" OR ")));
+    for value in values {
+        params.push(Box::new(format!("%{value}%")));
+    }
 }
 
 /// 将结构化数据序列化为 JSON。
