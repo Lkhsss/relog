@@ -549,3 +549,132 @@ mod database {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+#[cfg(test)]
+mod extractor {
+    use crate::{database::LogFilter, extractor::LogsQuery};
+
+    #[test]
+    fn test_multi_value_query_parameters() {
+        let query = LogsQuery::from_pairs(vec![
+            ("severity".to_owned(), "warning,error".to_owned()),
+            ("hostname".to_owned(), "host-a".to_owned()),
+            ("hostname".to_owned(), "host-b".to_owned()),
+            ("version".to_owned(), "1,2".to_owned()),
+        ])
+        .expect("多值参数应能解析");
+
+        let filter = LogFilter::from(query);
+
+        assert_eq!(filter.severity, vec![4, 3]);
+        assert_eq!(
+            filter.hostname,
+            vec!["host-a".to_owned(), "host-b".to_owned()]
+        );
+        assert_eq!(filter.version, vec![1, 2]);
+    }
+
+    #[test]
+    fn test_logs_query_into_log_filter() {
+        let query = LogsQuery::from_pairs(vec![
+            ("severity".to_owned(), "warning,error".to_owned()),
+            ("hostname".to_owned(), "host-a".to_owned()),
+            ("hostname".to_owned(), "host-b".to_owned()),
+            ("keyword".to_owned(), "error".to_owned()),
+        ])
+        .expect("查询参数应能解析");
+
+        let filter = LogFilter::from(query);
+
+        assert_eq!(filter.severity, vec![4, 3]);
+        assert_eq!(
+            filter.hostname,
+            vec!["host-a".to_owned(), "host-b".to_owned()]
+        );
+        assert_eq!(filter.keyword.as_deref(), Some("error"));
+    }
+
+    #[test]
+    fn test_invalid_multi_value_severity() {
+        let error =
+            LogsQuery::from_pairs(vec![("severity".to_owned(), "warning,bogus".to_owned())])
+                .expect_err("非法 severity 应返回错误");
+
+        assert!(error.to_string().contains("severity"));
+    }
+}
+
+#[cfg(test)]
+mod error {
+    use axum::{http::StatusCode, response::IntoResponse};
+
+    use crate::error::{DatabaseError, Error, QueryError};
+
+    #[test]
+    fn test_error_status_mapping() {
+        let response = Error::Query(QueryError::Invalid("bad".to_owned())).into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = Error::Database(DatabaseError::UnexpectedRowCount {
+            operation: "写入日志",
+            affected: 0,
+        })
+        .into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}
+
+#[cfg(test)]
+mod pagination {
+    use crate::{extractor::LogsQuery, model::PageResponse};
+
+    #[test]
+    fn test_default_page_and_size() {
+        let query = LogsQuery::from_pairs(Vec::new()).expect("默认分页参数应可用");
+
+        assert_eq!(query.page(), 1);
+        assert_eq!(query.size(), 100);
+        assert_eq!(query.offset(), 0);
+    }
+
+    #[test]
+    fn test_custom_page_and_size() {
+        let query = LogsQuery::from_pairs(vec![
+            ("page".to_owned(), "2".to_owned()),
+            ("size".to_owned(), "25".to_owned()),
+        ])
+        .expect("分页参数应能解析");
+
+        assert_eq!(query.page(), 2);
+        assert_eq!(query.size(), 25);
+        assert_eq!(query.offset(), 25);
+    }
+
+    #[test]
+    fn test_invalid_page_and_size() {
+        let error = LogsQuery::from_pairs(vec![("page".to_owned(), "0".to_owned())])
+            .expect_err("page=0 应被拒绝");
+        assert_eq!(error.to_string(), "page 必须大于 0");
+
+        let error = LogsQuery::from_pairs(vec![("size".to_owned(), "501".to_owned())])
+            .expect_err("size=501 应被拒绝");
+        assert!(error.to_string().contains("1~500"));
+    }
+
+    #[test]
+    fn test_page_response_serialization() {
+        let response = PageResponse {
+            page: 2,
+            size: 10,
+            total: 25,
+            data: Vec::new(),
+        };
+
+        let value = serde_json::to_value(&response).expect("应能序列化");
+
+        assert_eq!(value["page"].as_u64(), Some(2));
+        assert_eq!(value["size"].as_u64(), Some(10));
+        assert_eq!(value["total"].as_u64(), Some(25));
+        assert!(value["data"].as_array().is_some_and(|data| data.is_empty()));
+    }
+}

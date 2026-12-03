@@ -11,12 +11,14 @@ use tracing::{Level, debug, info, span, warn};
 use crate::{
     constant::{SYSLOG_MAX_MESSAGE_LEN, SYSLOG_PORT},
     database::LogDatabase,
+    error::Error,
     syslog::SyslogMessage,
 };
 
 pub mod constant;
 pub mod database;
 pub mod error;
+pub mod extractor;
 pub mod handler;
 pub mod logger;
 pub mod model;
@@ -26,7 +28,7 @@ pub mod syslog;
 pub mod test;
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> Result<(), Error> {
     // 日志初始化
     logger::init();
 
@@ -48,12 +50,12 @@ async fn main() -> anyhow::Result<()> {
     info!(%http_addr, "HTTP 面板服务已启动");
 
     let http_token = shutdown.child_token();
-    let http_task: JoinHandle<anyhow::Result<()>> = tokio::spawn(async move {
+    let http_task: JoinHandle<Result<(), Error>> = tokio::spawn(async move {
         axum::serve(http_listener, router::builder(app_state))
             // 取消后停止接收新连接，并等待在途请求完成
             .with_graceful_shutdown(http_token.cancelled_owned())
             .await
-            .map_err(anyhow::Error::from)
+            .map_err(Error::from)
     });
 
     // ---------------- syslog TCP 收集服务 ----------------
@@ -62,7 +64,7 @@ async fn main() -> anyhow::Result<()> {
     info!(%syslog_addr, "syslog TCP 服务已启动");
 
     let syslog_token = shutdown.child_token();
-    let syslog_task: JoinHandle<anyhow::Result<()>> =
+    let syslog_task: JoinHandle<Result<(), Error>> =
         tokio::spawn(serve_syslog(syslog_listener, syslog_token, database));
 
     // ---------------- 等待退出信号 ----------------
@@ -104,7 +106,7 @@ async fn serve_syslog(
     listener: TcpListener,
     token: CancellationToken,
     database: LogDatabase,
-) -> anyhow::Result<()> {
+) -> Result<(), Error> {
     let mut connections = JoinSet::new();
 
     loop {
@@ -163,7 +165,7 @@ async fn handle_syslog_connection(
     peer: SocketAddr,
     token: CancellationToken,
     database: LogDatabase,
-) -> anyhow::Result<()> {
+) -> Result<(), Error> {
     // syslog 消息通常较小，禁用 Nagle 以降低延迟
     stream.set_nodelay(true)?;
 
@@ -239,7 +241,7 @@ async fn save_raw_log(database: &LogDatabase, peer: SocketAddr, raw: &str) {
 }
 
 /// 等待 Ctrl+C（Unix 上同时支持 SIGTERM）。
-async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
+async fn wait_for_shutdown_signal() -> Result<(), Error> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

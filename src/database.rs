@@ -7,7 +7,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, bail};
 use duckdb::{DuckdbConnectionManager, ToSql, params, params_from_iter};
 use r2d2::{Pool, PooledConnection};
 use serde::Serialize;
@@ -16,6 +15,7 @@ use tracing::info;
 
 use crate::{
     constant,
+    error::DatabaseError,
     syslog::{Severity, StructuredDataElement, SyslogMessage},
 };
 
@@ -103,6 +103,9 @@ pub type LogConnection = PooledConnection<DuckdbConnectionManager>;
 /// DuckDB 连接池。
 pub type LogPool = Pool<DuckdbConnectionManager>;
 
+/// 数据库操作结果。
+pub type DbResult<T> = Result<T, DatabaseError>;
+
 /// 日志数据库句柄，克隆成本很低（内部共享同一个连接池）。
 #[derive(Clone)]
 pub struct LogDatabase {
@@ -111,22 +114,28 @@ pub struct LogDatabase {
 
 impl LogDatabase {
     /// 使用默认路径打开数据库。
-    pub fn new() -> anyhow::Result<Self> {
+    pub fn new() -> DbResult<Self> {
         Self::ensure_data_dir()?;
         Self::open(Self::path())
     }
 
     /// 打开（或创建）指定路径的数据库并初始化表结构。
-    pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+    pub fn open(path: impl AsRef<Path>) -> DbResult<Self> {
         let path = path.as_ref();
-        let manager = DuckdbConnectionManager::file(path)
-            .with_context(|| format!("无法打开 DuckDB 数据库 {}", path.display()))?;
+        let manager =
+            DuckdbConnectionManager::file(path).map_err(|source| DatabaseError::Open {
+                path: path.display().to_string(),
+                source,
+            })?;
 
         let pool = Pool::builder()
             .max_size(POOL_MAX_SIZE)
             .test_on_check_out(true)
             .build(manager)
-            .with_context(|| format!("无法创建 DuckDB 连接池 {}", path.display()))?;
+            .map_err(|source| DatabaseError::CreatePool {
+                path: path.display().to_string(),
+                source,
+            })?;
 
         let database = Self { pool };
         database.init_schema()?;
@@ -146,28 +155,34 @@ impl LogDatabase {
     }
 
     /// 从连接池获取一个连接。
-    pub fn connection(&self) -> anyhow::Result<LogConnection> {
-        self.pool.get().context("无法从 DuckDB 连接池获取连接")
+    pub fn connection(&self) -> DbResult<LogConnection> {
+        self.pool.get().map_err(|source| DatabaseError::R2d2 {
+            context: "无法从 DuckDB 连接池获取连接",
+            source,
+        })
     }
 
     /// 创建 `logs` 表与自增序列。
-    fn init_schema(&self) -> anyhow::Result<()> {
+    fn init_schema(&self) -> DbResult<()> {
         let connection = self.connection()?;
         connection
             .execute_batch(INIT_SQL)
-            .context("初始化 logs 表失败")?;
+            .map_err(|source| DatabaseError::DuckDb {
+                context: "初始化 logs 表失败",
+                source,
+            })?;
         Ok(())
     }
 
     /// 确保默认数据目录存在。
-    fn ensure_data_dir() -> anyhow::Result<()> {
+    fn ensure_data_dir() -> DbResult<()> {
         fs::create_dir_all(constant::DATA_DIR)
-            .with_context(|| format!("无法创建数据目录 {}", constant::DATA_DIR))
+            .map_err(|source| DatabaseError::CreateDataDir { source })
     }
 }
 impl LogDatabase {
     /// 写入一条已解析的 syslog 日志，返回自增 ID。
-    pub fn insert_log(&self, peer: &str, message: &SyslogMessage) -> anyhow::Result<i64> {
+    pub fn insert_log(&self, peer: &str, message: &SyslogMessage) -> DbResult<i64> {
         let structured_data = structured_data_json(&message.structured_data);
         let connection = self.connection()?;
 
@@ -189,41 +204,59 @@ impl LogDatabase {
                     peer,
                 ],
             )
-            .context("写入 syslog 日志失败")?;
+            .map_err(|source| DatabaseError::DuckDb {
+                context: "写入 syslog 日志失败",
+                source,
+            })?;
 
         if inserted != 1 {
-            bail!("写入 syslog 日志失败：影响行数为 {inserted}");
+            return Err(DatabaseError::UnexpectedRowCount {
+                operation: "写入 syslog 日志",
+                affected: inserted,
+            });
         }
 
         connection
             .query_row("SELECT currval('logs_id_seq')", [], |row| {
                 row.get::<_, i64>(0)
             })
-            .context("读取新日志 ID 失败")
+            .map_err(|source| DatabaseError::DuckDb {
+                context: "读取新日志 ID 失败",
+                source,
+            })
     }
 
     /// 写入一条无法解析的原始报文。
-    pub fn insert_raw(&self, peer: &str, raw: &str) -> anyhow::Result<i64> {
+    pub fn insert_raw(&self, peer: &str, raw: &str) -> DbResult<i64> {
         let connection = self.connection()?;
         let inserted = connection
             .execute(INSERT_RAW_SQL, params![raw, peer])
-            .context("写入原始 syslog 日志失败")?;
+            .map_err(|source| DatabaseError::DuckDb {
+                context: "写入原始 syslog 日志失败",
+                source,
+            })?;
 
         if inserted != 1 {
-            bail!("写入原始 syslog 日志失败：影响行数为 {inserted}");
+            return Err(DatabaseError::UnexpectedRowCount {
+                operation: "写入原始 syslog 日志",
+                affected: inserted,
+            });
         }
 
         connection
             .query_row("SELECT currval('logs_id_seq')", [], |row| {
                 row.get::<_, i64>(0)
             })
-            .context("读取新日志 ID 失败")
+            .map_err(|source| DatabaseError::DuckDb {
+                context: "读取新日志 ID 失败",
+                source,
+            })
     }
 
     /// 分页查询日志，按 ID 倒序返回。
     ///
     /// 不带筛选条件，保留给只需要分页的调用方。
-    pub fn query_logs(&self, limit: u32, offset: u32) -> anyhow::Result<Vec<LogRecord>> {
+    pub fn query_logs(&self, limit: u32, offset: u32) -> DbResult<Vec<LogRecord>> {
         self.query_logs_filtered(&LogFilter::default(), limit, offset)
     }
 
@@ -233,7 +266,7 @@ impl LogDatabase {
         filter: &LogFilter,
         limit: u32,
         offset: u32,
-    ) -> anyhow::Result<Vec<LogRecord>> {
+    ) -> DbResult<Vec<LogRecord>> {
         let limit = normalize_limit(limit);
         let (where_clause, mut query_params) = build_filter_clause(filter);
         query_params.push(Box::new(i64::from(limit)));
@@ -241,7 +274,12 @@ impl LogDatabase {
 
         let sql = format!("{SELECT_LOGS_BASE_SQL}\n{where_clause}\n{SELECT_LOGS_ORDER_SQL}");
         let connection = self.connection()?;
-        let mut statement = connection.prepare(&sql).context("准备日志查询失败")?;
+        let mut statement = connection
+            .prepare(&sql)
+            .map_err(|source| DatabaseError::DuckDb {
+                context: "准备日志查询失败",
+                source,
+            })?;
 
         let rows = statement
             .query_map(params_from_iter(query_params), |row| {
@@ -268,32 +306,41 @@ impl LogDatabase {
                     peer: row.get(13)?,
                 })
             })
-            .context("执行日志查询失败")?;
+            .map_err(|source| DatabaseError::DuckDb {
+                context: "执行日志查询失败",
+                source,
+            })?;
 
         let logs = rows
             .collect::<Result<Vec<_>, _>>()
-            .context("读取日志查询结果失败")?;
+            .map_err(|source| DatabaseError::DuckDb {
+                context: "读取日志查询结果失败",
+                source,
+            })?;
         Ok(logs)
     }
 
     /// 查询最近的日志。
-    pub fn recent_logs(&self, limit: u32) -> anyhow::Result<Vec<LogRecord>> {
+    pub fn recent_logs(&self, limit: u32) -> DbResult<Vec<LogRecord>> {
         self.query_logs(limit, 0)
     }
 
     /// 统计日志总数。
-    pub fn count_logs(&self) -> anyhow::Result<u64> {
+    pub fn count_logs(&self) -> DbResult<u64> {
         self.count_logs_filtered(&LogFilter::default())
     }
 
     /// 按筛选条件统计日志数量。
-    pub fn count_logs_filtered(&self, filter: &LogFilter) -> anyhow::Result<u64> {
+    pub fn count_logs_filtered(&self, filter: &LogFilter) -> DbResult<u64> {
         let (where_clause, query_params) = build_filter_clause(filter);
         let sql = format!("{COUNT_LOGS_BASE_SQL}\n{where_clause}");
         let connection = self.connection()?;
         let count: i64 = connection
             .query_row(&sql, params_from_iter(query_params), |row| row.get(0))
-            .context("统计日志数量失败")?;
+            .map_err(|source| DatabaseError::DuckDb {
+                context: "统计日志数量失败",
+                source,
+            })?;
         Ok(count.max(0) as u64)
     }
 }

@@ -1,7 +1,10 @@
 use axum::{Router, routing::get};
 use memory_serve::MemoryServe;
 
-use crate::{database::LogDatabase, handler::list_logs};
+use crate::{
+    database::LogDatabase,
+    handler::{count, list_logs},
+};
 
 /// 全局应用状态。
 #[derive(Clone)]
@@ -26,4 +29,5 @@ pub fn api() -> Router<AppState> {
     Router::new()
         // .route("/hello", get(|| async { "Hello!" }))
         .route("/logs", get(list_logs))
+        .route("/count", get(count))
 }
