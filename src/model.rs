@@ -1,16 +1,4 @@
+pub mod log;
+pub mod response;
+
 use serde::Serialize;
-
-use crate::database::LogRecord;
-
-/// 分页响应。
-#[derive(Debug, Clone, Serialize)]
-pub struct PageResponse {
-    /// 当前页码，从 1 开始。
-    pub page: u32,
-    /// 每页条数。
-    pub size: u32,
-    /// 当前筛选条件下的总条数。
-    pub total: u64,
-    /// 当前页数据。
-    pub data: Vec<LogRecord>,
-}

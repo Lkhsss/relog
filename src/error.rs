@@ -9,13 +9,13 @@ use thiserror::Error as ThisError;
 /// 应用统一错误。
 #[derive(Debug, ThisError)]
 pub enum Error {
-    /// syslog 解析错误。
-    #[error(transparent)]
-    Parse(#[from] ParseError),
-
     /// HTTP 查询参数错误。
     #[error(transparent)]
     Query(#[from] QueryError),
+
+    /// 请求数据校验失败。
+    #[error("{0}")]
+    Validation(String),
 
     /// 数据库错误。
     #[error(transparent)]
@@ -33,7 +33,7 @@ pub enum Error {
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let status = match &self {
-            Self::Parse(_) | Self::Query(_) => StatusCode::BAD_REQUEST,
+            Self::Query(_) | Self::Validation(_) => StatusCode::BAD_REQUEST,
             Self::Database(_) | Self::Io(_) | Self::Join(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
 
@@ -100,35 +100,24 @@ pub enum DatabaseError {
         source: r2d2::Error,
     },
 
+    /// 序列化 `fields` 失败。
+    #[error("序列化 fields 失败: {source}")]
+    Serialize {
+        #[source]
+        source: serde_json::Error,
+    },
+
+    /// 格式化入库时间失败。
+    #[error("格式化 ingest_time 失败: {source}")]
+    FormatTime {
+        #[source]
+        source: time::error::Format,
+    },
+
     /// 写入影响行数不符合预期。
     #[error("{operation}失败：影响行数为 {affected}")]
     UnexpectedRowCount {
         operation: &'static str,
         affected: usize,
     },
-}
-
-/// syslog 反序列化错误。
-#[derive(ThisError, Debug, Clone, PartialEq, Eq)]
-pub enum ParseError {
-    #[error("报文为空")]
-    Empty,
-    #[error("缺少 `<PRI>` 前缀。")]
-    MissingPriority,
-    #[error("PRI 不是合法数字")]
-    InvalidPriority,
-    #[error("PRI {0} 超出 RFC 规定的 0~191")]
-    PriorityOutOfRange(u16),
-    #[error("RFC 5424 VERSION 非法")]
-    InvalidVersion,
-    #[error("缺少字段 {0}")]
-    MissingHeaderField(&'static str),
-    #[error("字段 {0} 非法")]
-    InvalidHeaderField(&'static str),
-    #[error("结构化数据非法: {0}")]
-    InvalidStructuredData(&'static str),
-    #[error("结构化数据结束后存在非法字符")]
-    TrailingData,
-    #[error("既不是 RFC 5424 也不是 RFC 3164")]
-    UnsupportedFormat,
 }

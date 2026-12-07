@@ -1,0 +1,11 @@
+@import "tailwindcss";
+
+
+@theme {
+  --color-primary-100: oklch(68.5% 0.155 230);
+  --color-primary-200: oklch(57.8% 0.19021 254.988);
+  --color-primary-300: oklch(48.844% 0.24324 262.893);
+  --color-text-muted: #6B7280;
+  --color-text-hover: #374151;
+  --color-bg: var(--color-gray-200); /* 你之前定义的那个 */
+}

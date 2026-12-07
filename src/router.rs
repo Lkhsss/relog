@@ -3,7 +3,7 @@ use memory_serve::MemoryServe;
 
 use crate::{
     database::LogDatabase,
-    handler::{count, list_logs},
+    handler::{count, ingest_log, list_logs},
 };
 
 /// 全局应用状态。
@@ -28,6 +28,6 @@ pub fn spa() -> MemoryServe {
 pub fn api() -> Router<AppState> {
     Router::new()
         // .route("/hello", get(|| async { "Hello!" }))
-        .route("/logs", get(list_logs))
+        .route("/logs", get(list_logs).post(ingest_log))
         .route("/count", get(count))
 }

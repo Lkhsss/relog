@@ -9,14 +9,14 @@ use std::{
 
 use duckdb::{DuckdbConnectionManager, ToSql, params, params_from_iter};
 use r2d2::{Pool, PooledConnection};
-use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, to_string};
+use time::format_description::well_known::Rfc3339;
 use tracing::info;
 
 use crate::{
     constant,
     error::DatabaseError,
-    syslog::{Severity, StructuredDataElement, SyslogMessage},
+    model::log::{Level, Log, Record, StoredRecord},
 };
 
 use crate::sql::*;
@@ -30,65 +30,27 @@ const DEFAULT_LOG_LIMIT: u32 = 100;
 /// 单次查询最多返回条数。
 const MAX_LOG_LIMIT: u32 = 500;
 
-/// 查询返回的一条日志记录。
-#[derive(Debug, Clone, Serialize)]
-pub struct LogRecord {
-    /// 自增主键。
-    pub id: i64,
-    /// 入库时间，由 DuckDB 以字符串返回。
-    pub received_at: String,
-    /// `rfc5424`、`rfc3164` 或 `raw`。
-    pub format: String,
-    /// 设施；原始报文为 `None`。
-    pub facility: Option<u8>,
-    /// 严重级别数值；原始报文为 `None`。
-    pub severity: Option<u8>,
-    /// 严重级别名称。
-    pub severity_name: Option<String>,
-    /// RFC 5424 VERSION。
-    pub version: Option<u16>,
-    /// 报文中的原始时间戳。
-    pub timestamp: Option<String>,
-    /// 主机名。
-    pub hostname: Option<String>,
-    /// 应用名。
-    pub app_name: Option<String>,
-    /// 进程号。
-    pub process_id: Option<String>,
-    /// 消息 ID。
-    pub message_id: Option<String>,
-    /// 结构化数据（JSON）。
-    pub structured_data: Value,
-    /// 消息正文。
-    pub message: Option<String>,
-    /// 来源地址。
-    pub peer: String,
-}
 /// 日志查询筛选条件。
 ///
 /// 同一字段内的多个值之间是 OR 关系，不同字段之间是 AND 关系。
-/// 文本字段使用大小写不敏感的包含匹配；`keyword` 会同时搜索正文、格式、
-/// 时间戳、主机名、应用名、进程号、消息 ID、结构化数据和来源地址。
+/// 文本字段使用大小写不敏感的包含匹配；`keyword` 会同时搜索来源类型、
+/// 应用名、进程号、结构化字段、发送端时间与来源 IP。
 #[derive(Debug, Clone, Default)]
-pub struct LogFilter {
-    /// 严重级别（0~7），多选。
-    pub severity: Vec<u8>,
-    /// 设施（0~23），多选。
-    pub facility: Vec<u8>,
-    /// 报文格式：`rfc5424`、`rfc3164` 或 `raw`，多选。
-    pub format: Vec<String>,
+pub struct RecordFilter {
+    /// 日志等级（0~5），多选。
+    pub level: Vec<u8>,
+    /// 来源类型，多选。
+    pub source: Vec<String>,
     /// 主机名，多选。
-    pub hostname: Vec<String>,
+    pub host: Vec<String>,
     /// 应用名，多选。
-    pub app_name: Vec<String>,
+    pub app: Vec<String>,
     /// 进程号，多选。
-    pub process_id: Vec<String>,
-    /// 消息 ID，多选。
-    pub message_id: Vec<String>,
-    /// 来源地址，多选。
-    pub peer: Vec<String>,
-    /// RFC 5424 VERSION，多选。
-    pub version: Vec<u16>,
+    pub pid: Vec<String>,
+    /// 日志信息，多选。
+    pub msg: Vec<String>,
+    /// 来源 IP，多选。
+    pub remote_ip: Vec<String>,
     /// 全文关键字。
     pub keyword: Option<String>,
     /// 入库时间下界（含），如 `2026-12-01 00:00:00`。
@@ -180,65 +142,51 @@ impl LogDatabase {
             .map_err(|source| DatabaseError::CreateDataDir { source })
     }
 }
-impl LogDatabase {
-    /// 写入一条已解析的 syslog 日志，返回自增 ID。
-    pub fn insert_log(&self, peer: &str, message: &SyslogMessage) -> DbResult<i64> {
-        let structured_data = structured_data_json(&message.structured_data);
-        let connection = self.connection()?;
 
+impl LogDatabase {
+    /// 写入一条日志记录，返回自增 ID。
+    pub fn insert_record(&self, record: &Record) -> DbResult<i64> {
+        let fields = record
+            .log
+            .fields
+            .as_ref()
+            .map(to_string)
+            .transpose()
+            .map_err(|source| DatabaseError::Serialize { source })?;
+        let level = record.log.level.map(|level| level as u8);
+        // 截断到毫秒：RFC 3339 允许任意小数位，但部分前端 Date 只稳定支持 3 位。
+        let ingest_time = record
+            .ingest_time
+            .replace_millisecond(record.ingest_time.millisecond())
+            .unwrap_or(record.ingest_time)
+            .format(&Rfc3339)
+            .map_err(|source| DatabaseError::FormatTime { source })?;
+
+        let connection = self.connection()?;
         let inserted = connection
             .execute(
                 INSERT_LOG_SQL,
                 params![
-                    message.format.name(),
-                    message.facility,
-                    message.severity as u8,
-                    message.version,
-                    message.timestamp,
-                    message.hostname,
-                    message.app_name,
-                    message.process_id,
-                    message.message_id,
-                    structured_data,
-                    message.message,
-                    peer,
+                    record.log.source,
+                    record.log.host,
+                    record.log.app,
+                    record.log.pid,
+                    level,
+                    record.log.msg,
+                    fields,
+                    record.log.timestamp,
+                    ingest_time,
+                    record.remote_ip,
                 ],
             )
             .map_err(|source| DatabaseError::DuckDb {
-                context: "写入 syslog 日志失败",
+                context: "写入日志失败",
                 source,
             })?;
 
         if inserted != 1 {
             return Err(DatabaseError::UnexpectedRowCount {
-                operation: "写入 syslog 日志",
-                affected: inserted,
-            });
-        }
-
-        connection
-            .query_row("SELECT currval('logs_id_seq')", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .map_err(|source| DatabaseError::DuckDb {
-                context: "读取新日志 ID 失败",
-                source,
-            })
-    }
-
-    /// 写入一条无法解析的原始报文。
-    pub fn insert_raw(&self, peer: &str, raw: &str) -> DbResult<i64> {
-        let connection = self.connection()?;
-        let inserted = connection
-            .execute(INSERT_RAW_SQL, params![raw, peer])
-            .map_err(|source| DatabaseError::DuckDb {
-                context: "写入原始 syslog 日志失败",
-                source,
-            })?;
-
-        if inserted != 1 {
-            return Err(DatabaseError::UnexpectedRowCount {
-                operation: "写入原始 syslog 日志",
+                operation: "写入日志",
                 affected: inserted,
             });
         }
@@ -256,17 +204,17 @@ impl LogDatabase {
     /// 分页查询日志，按 ID 倒序返回。
     ///
     /// 不带筛选条件，保留给只需要分页的调用方。
-    pub fn query_logs(&self, limit: u32, offset: u32) -> DbResult<Vec<LogRecord>> {
-        self.query_logs_filtered(&LogFilter::default(), limit, offset)
+    pub fn query_records(&self, limit: u32, offset: u32) -> DbResult<Vec<StoredRecord>> {
+        self.query_records_filtered(&RecordFilter::default(), limit, offset)
     }
 
     /// 按筛选条件分页查询日志，按 ID 倒序返回。
-    pub fn query_logs_filtered(
+    pub fn query_records_filtered(
         &self,
-        filter: &LogFilter,
+        filter: &RecordFilter,
         limit: u32,
         offset: u32,
-    ) -> DbResult<Vec<LogRecord>> {
+    ) -> DbResult<Vec<StoredRecord>> {
         let limit = normalize_limit(limit);
         let (where_clause, mut query_params) = build_filter_clause(filter);
         query_params.push(Box::new(i64::from(limit)));
@@ -283,27 +231,23 @@ impl LogDatabase {
 
         let rows = statement
             .query_map(params_from_iter(query_params), |row| {
-                let severity: Option<u8> = row.get(4)?;
-                let severity_name = severity
-                    .and_then(Severity::from_value)
-                    .map(|severity| severity.name().to_owned());
+                let level: Option<u8> = row.get(7)?;
+                let fields: Option<String> = row.get(9)?;
 
-                Ok(LogRecord {
+                Ok(StoredRecord {
                     id: row.get(0)?,
-                    received_at: row.get(1)?,
-                    format: row.get(2)?,
-                    facility: row.get(3)?,
-                    severity,
-                    severity_name,
-                    version: row.get(5)?,
-                    timestamp: row.get(6)?,
-                    hostname: row.get(7)?,
-                    app_name: row.get(8)?,
-                    process_id: row.get(9)?,
-                    message_id: row.get(10)?,
-                    structured_data: parse_structured_data(&row.get::<_, String>(11)?),
-                    message: row.get(12)?,
-                    peer: row.get(13)?,
+                    ingest_time: row.get(1)?,
+                    remote_ip: row.get(2)?,
+                    log: Log {
+                        source: row.get(3)?,
+                        host: row.get(4)?,
+                        app: row.get(5)?,
+                        pid: row.get(6)?,
+                        level: level.and_then(Level::from_value),
+                        msg: row.get(8)?,
+                        fields: fields.as_deref().map(parse_fields),
+                        timestamp: row.get(10)?,
+                    },
                 })
             })
             .map_err(|source| DatabaseError::DuckDb {
@@ -311,27 +255,27 @@ impl LogDatabase {
                 source,
             })?;
 
-        let logs = rows
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|source| DatabaseError::DuckDb {
-                context: "读取日志查询结果失败",
-                source,
-            })?;
-        Ok(logs)
+        let records =
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|source| DatabaseError::DuckDb {
+                    context: "读取日志查询结果失败",
+                    source,
+                })?;
+        Ok(records)
     }
 
     /// 查询最近的日志。
-    pub fn recent_logs(&self, limit: u32) -> DbResult<Vec<LogRecord>> {
-        self.query_logs(limit, 0)
+    pub fn recent_records(&self, limit: u32) -> DbResult<Vec<StoredRecord>> {
+        self.query_records(limit, 0)
     }
 
     /// 统计日志总数。
-    pub fn count_logs(&self) -> DbResult<u64> {
-        self.count_logs_filtered(&LogFilter::default())
+    pub fn count_records(&self) -> DbResult<u64> {
+        self.count_records_filtered(&RecordFilter::default())
     }
 
     /// 按筛选条件统计日志数量。
-    pub fn count_logs_filtered(&self, filter: &LogFilter) -> DbResult<u64> {
+    pub fn count_records_filtered(&self, filter: &RecordFilter) -> DbResult<u64> {
         let (where_clause, query_params) = build_filter_clause(filter);
         let sql = format!("{COUNT_LOGS_BASE_SQL}\n{where_clause}");
         let connection = self.connection()?;
@@ -358,50 +302,36 @@ fn normalize_limit(limit: u32) -> u32 {
 type SqlParameters = Vec<Box<dyn ToSql>>;
 
 /// 生成日志查询的 WHERE 子句与绑定参数。
-fn build_filter_clause(filter: &LogFilter) -> (String, SqlParameters) {
+fn build_filter_clause(filter: &RecordFilter) -> (String, SqlParameters) {
     let mut conditions = Vec::new();
     let mut params: SqlParameters = Vec::new();
 
-    push_in_filter(&mut conditions, &mut params, "severity", &filter.severity);
-    push_in_filter(&mut conditions, &mut params, "facility", &filter.facility);
-    push_in_filter(&mut conditions, &mut params, "format", &filter.format);
-    push_in_filter(&mut conditions, &mut params, "version", &filter.version);
-
-    push_text_filter(&mut conditions, &mut params, "hostname", &filter.hostname);
-    push_text_filter(&mut conditions, &mut params, "app_name", &filter.app_name);
-    push_text_filter(
-        &mut conditions,
-        &mut params,
-        "process_id",
-        &filter.process_id,
-    );
-    push_text_filter(
-        &mut conditions,
-        &mut params,
-        "message_id",
-        &filter.message_id,
-    );
-    push_text_filter(&mut conditions, &mut params, "peer", &filter.peer);
+    push_in_filter(&mut conditions, &mut params, "level", &filter.level);
+    push_text_filter(&mut conditions, &mut params, "source", &filter.source);
+    push_text_filter(&mut conditions, &mut params, "host", &filter.host);
+    push_text_filter(&mut conditions, &mut params, "app", &filter.app);
+    push_text_filter(&mut conditions, &mut params, "pid", &filter.pid);
+    push_text_filter(&mut conditions, &mut params, "msg", &filter.msg);
+    push_text_filter(&mut conditions, &mut params, "remote_ip", &filter.remote_ip);
 
     if let Some(keyword) = &filter.keyword {
         let pattern = format!("%{keyword}%");
         conditions.push(
-            "(message ILIKE ? OR format ILIKE ? OR timestamp ILIKE ? OR hostname ILIKE ? \
-             OR app_name ILIKE ? OR process_id ILIKE ? OR message_id ILIKE ? \
-             OR structured_data ILIKE ? OR peer ILIKE ?)"
+            "(source ILIKE ? OR host ILIKE ? OR app ILIKE ? OR pid ILIKE ? OR msg ILIKE ? \
+             OR fields ILIKE ? OR timestamp ILIKE ? OR remote_ip ILIKE ?)"
                 .to_owned(),
         );
-        for _ in 0..9 {
+        for _ in 0..8 {
             params.push(Box::new(pattern.clone()));
         }
     }
 
     if let Some(start) = &filter.start {
-        conditions.push("received_at >= CAST(? AS TIMESTAMP)".to_owned());
+        conditions.push("CAST(ingest_time AS TIMESTAMP) >= CAST(? AS TIMESTAMP)".to_owned());
         params.push(Box::new(start.clone()));
     }
     if let Some(end) = &filter.end {
-        conditions.push("received_at <= CAST(? AS TIMESTAMP)".to_owned());
+        conditions.push("CAST(ingest_time AS TIMESTAMP) <= CAST(? AS TIMESTAMP)".to_owned());
         params.push(Box::new(end.clone()));
     }
 
@@ -455,36 +385,7 @@ fn push_text_filter(
     }
 }
 
-/// 将结构化数据序列化为 JSON。
-fn structured_data_json(elements: &[StructuredDataElement]) -> String {
-    let elements = elements
-        .iter()
-        .map(|element| {
-            let parameters = element
-                .parameters
-                .iter()
-                .map(|(name, value)| {
-                    serde_json::json!({
-                        "name": name.as_str(),
-                        "value": value.as_str(),
-                    })
-                })
-                .collect::<Vec<_>>();
-
-            serde_json::json!({
-                "id": element.id.as_str(),
-                "parameters": parameters,
-            })
-        })
-        .collect::<Vec<_>>();
-
-    Value::Array(elements).to_string()
-}
-
-/// 解析数据库中的结构化数据 JSON；损坏时返回空数组。
-fn parse_structured_data(raw: &str) -> Value {
-    match serde_json::from_str(raw) {
-        Ok(value) => value,
-        Err(_) => Value::Array(Vec::new()),
-    }
+/// 解析数据库中的结构化字段 JSON；损坏时返回 `null`。
+fn parse_fields(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap_or(Value::Null)
 }

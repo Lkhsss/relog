@@ -5,8 +5,7 @@ edition = "2024"
 
 [dependencies]
 axum = "=0.8.9"
-tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "io-util", "signal", "macros"] }
-tokio-util = { version = "=0.7.20", features = ["rt"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "signal", "macros"] }
 memory-serve = "=2.4.0"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
@@ -14,10 +13,14 @@ r2d2 = "0.8.10"
 duckdb = { version = "1.20001.0", features = ["bundled", "r2d2"] }
 thiserror = "2.0.21"
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
+time = { version = "0.3.55", features = ["formatting"] }
 
 [build-dependencies]
 memory-serve = "=2.4.0"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 
 
 [profile.release]

@@ -1,6 +1,6 @@
 //! # 日志查询参数提取器
 //!
-//! 将 HTTP query string 解析为 [`LogsQuery`]，并转换为 [`LogFilter`]。
+//! 将 HTTP query string 解析为 [`LogsQuery`]，并转换为 [`RecordFilter`]。
 
 use axum::{
     extract::{FromRequestParts, Query},
@@ -8,9 +8,9 @@ use axum::{
 };
 
 use crate::{
-    database::LogFilter,
+    database::RecordFilter,
     error::{Error, QueryError},
-    syslog::Severity,
+    model::log::Level,
 };
 
 /// 默认页码。
@@ -27,15 +27,13 @@ const MAX_PAGE_SIZE: u32 = 500;
 pub struct LogsQuery {
     page: u32,
     size: u32,
-    severity: Vec<u8>,
-    facility: Vec<u8>,
-    format: Vec<String>,
-    hostname: Vec<String>,
-    app_name: Vec<String>,
-    process_id: Vec<String>,
-    message_id: Vec<String>,
-    peer: Vec<String>,
-    version: Vec<u16>,
+    level: Vec<u8>,
+    source: Vec<String>,
+    host: Vec<String>,
+    app: Vec<String>,
+    pid: Vec<String>,
+    msg: Vec<String>,
+    remote_ip: Vec<String>,
     keyword: Option<String>,
     start: Option<String>,
     end: Option<String>,
@@ -44,20 +42,18 @@ pub struct LogsQuery {
 impl LogsQuery {
     /// 从原始查询参数构建。
     ///
-    /// 支持 `severity=warning,error` 和 `severity=warning&severity=error` 两种多值写法。
+    /// 支持 `level=warn,error` 和 `level=warn&level=error` 两种多值写法。
     pub(crate) fn from_pairs(pairs: Vec<(String, String)>) -> Result<Self, QueryError> {
         let mut query = Self {
             page: DEFAULT_PAGE,
             size: DEFAULT_PAGE_SIZE,
-            severity: Vec::new(),
-            facility: Vec::new(),
-            format: Vec::new(),
-            hostname: Vec::new(),
-            app_name: Vec::new(),
-            process_id: Vec::new(),
-            message_id: Vec::new(),
-            peer: Vec::new(),
-            version: Vec::new(),
+            level: Vec::new(),
+            source: Vec::new(),
+            host: Vec::new(),
+            app: Vec::new(),
+            pid: Vec::new(),
+            msg: Vec::new(),
+            remote_ip: Vec::new(),
             keyword: None,
             start: None,
             end: None,
@@ -85,37 +81,17 @@ impl LogsQuery {
                     }
                     query.size = size;
                 }
-                "severity" => {
+                "level" => {
                     for part in split_values(&value) {
-                        query.severity.push(parse_severity(part)?);
+                        query.level.push(parse_level(part)?);
                     }
                 }
-                "facility" => {
-                    for part in split_values(&value) {
-                        let facility = part.parse::<u8>().map_err(|_| {
-                            QueryError::Invalid(format!("facility 必须是 0~23 的整数: {part}"))
-                        })?;
-                        if facility > 23 {
-                            return Err(QueryError::Invalid(format!(
-                                "facility 超出 0~23: {facility}"
-                            )));
-                        }
-                        query.facility.push(facility);
-                    }
-                }
-                "format" => append_values(&mut query.format, &value),
-                "hostname" => append_values(&mut query.hostname, &value),
-                "app_name" => append_values(&mut query.app_name, &value),
-                "process_id" => append_values(&mut query.process_id, &value),
-                "message_id" => append_values(&mut query.message_id, &value),
-                "peer" => append_values(&mut query.peer, &value),
-                "version" => {
-                    for part in split_values(&value) {
-                        query.version.push(part.parse::<u16>().map_err(|_| {
-                            QueryError::Invalid(format!("version 必须是 0~65535 的整数: {part}"))
-                        })?);
-                    }
-                }
+                "source" => append_values(&mut query.source, &value),
+                "host" => append_values(&mut query.host, &value),
+                "app" | "application" => append_values(&mut query.app, &value),
+                "pid" => append_values(&mut query.pid, &value),
+                "msg" | "message" => append_values(&mut query.msg, &value),
+                "remote_ip" | "ip" => append_values(&mut query.remote_ip, &value),
                 "keyword" | "q" | "search" => query.keyword = non_empty(value),
                 "start" | "from" | "start_time" => query.start = non_empty(value),
                 "end" | "to" | "end_time" => query.end = non_empty(value),
@@ -142,18 +118,16 @@ impl LogsQuery {
     }
 }
 
-impl From<LogsQuery> for LogFilter {
+impl From<LogsQuery> for RecordFilter {
     fn from(query: LogsQuery) -> Self {
         Self {
-            severity: query.severity,
-            facility: query.facility,
-            format: query.format,
-            hostname: query.hostname,
-            app_name: query.app_name,
-            process_id: query.process_id,
-            message_id: query.message_id,
-            peer: query.peer,
-            version: query.version,
+            level: query.level,
+            source: query.source,
+            host: query.host,
+            app: query.app,
+            pid: query.pid,
+            msg: query.msg,
+            remote_ip: query.remote_ip,
             keyword: query.keyword,
             start: query.start,
             end: query.end,
@@ -189,14 +163,12 @@ fn append_values(target: &mut Vec<String>, raw: &str) {
     }
 }
 
-fn parse_severity(value: &str) -> Result<u8, QueryError> {
-    Severity::parse(value)
-        .map(|severity| severity as u8)
-        .ok_or_else(|| {
-            QueryError::Invalid(format!(
-                "无法识别的 severity: {value}（可用 0~7 或 emergency/alert/critical/error/warning/notice/informational/debug）"
-            ))
-        })
+fn parse_level(value: &str) -> Result<u8, QueryError> {
+    Level::parse(value).map(|level| level as u8).ok_or_else(|| {
+        QueryError::Invalid(format!(
+            "无法识别的 level: {value}（可用 0~5 或 fatal/error/warn/info/debug/trace）"
+        ))
+    })
 }
 
 fn non_empty(value: String) -> Option<String> {
