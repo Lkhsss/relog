@@ -25,7 +25,7 @@ cargo run
 | `level` | string / number | 否 | `fatal`/`error`/`warn`/`info`/`debug`/`trace` 或 `0~5` |
 | `msg` | string | 是 | 日志信息，不能为空 |
 | `fields` | object | 否 | 原始日志中的结构化键值对 |
-| `timestamp` | string | 否 | 发送端声称的时间 |
+| `time                   ` | string | 否 | 发送端声称的时间 |
 
 服务端落库时会额外写入 `id`、`ingest_time`（入库时间，RFC 3339 格式，如
 `2026-12-07T10:00:00.123Z`）和 `remote_ip`（来源 IP）。
@@ -69,4 +69,38 @@ curl -X POST http://127.0.0.1:8080/api/logs \
 | `source` / `host` / `app` / `pid` / `msg` / `remote_ip` | 文本包含匹配 |
 | `keyword` | 全文关键字（搜索来源、主机名、应用、进程号、日志信息、结构化字段、发送端时间与来源 IP） |
 | `start` / `end` | 入库时间范围，支持 `2026-12-01 00:00:00` 或 RFC 3339（如 `2026-12-01T00:00:00Z`） |
+
+### 聚合统计
+
+- `GET /api/stats`：按筛选条件返回总量、等级分布、应用/主机数与分桶统计。
+
+该接口复用上面的全部筛选参数，并额外支持：
+
+| 参数 | 说明 |
+| --- | --- |
+| `bucket` | 分桶粒度：`hour` / `day` / `week` / `month`，默认 `day` |
+| `offset` | 时区偏移（分钟），采用 JS `Date#getTimezoneOffset()` 语义，如 UTC+8 传 `-480`，默认 `0` |
+
+响应示例：
+
+```json
+{
+  "total": 123,
+  "by_level": { "fatal": 1, "error": 2, "warn": 3, "info": 4, "debug": 5, "trace": 6 },
+  "apps": 3,
+  "hosts": 2,
+  "buckets": [
+    { "date": "2026-12-07", "total": 40, "levels": { "warn": 40 } }
+  ]
+}
+```
+
+- `total`：筛选范围内的日志总数，包含未设置等级的日志。
+- `by_level` / 桶内 `levels`：只输出非零等级；未设置等级的日志计入 `unknown`。
+- `apps` / `hosts`：`app` / `host` 的去重计数，NULL 不计入。
+- `buckets`：只返回有数据的桶，按时间升序。`date` 为本地时间的桶起点：
+  - `hour`：`YYYY-MM-DDTHH:00:00`
+  - `day` / `week`：`YYYY-MM-DD`（`week` 以周一为起点）
+  - `month`：`YYYY-MM`
+- `start` / `end` 缺省时不限制时间范围。
 

@@ -16,7 +16,10 @@ use tracing::info;
 use crate::{
     constant,
     error::DatabaseError,
-    model::log::{Level, Log, Record, StoredRecord},
+    model::{
+        log::{Level, Log, Record, StoredRecord},
+        stats::{Bucket, LevelCounts, StatsBucket, StatsResponse},
+    },
 };
 
 use crate::sql::*;
@@ -174,7 +177,7 @@ impl LogDatabase {
                     level,
                     record.log.msg,
                     fields,
-                    record.log.timestamp,
+                    record.log.time,
                     ingest_time,
                     record.remote_ip,
                 ],
@@ -246,7 +249,7 @@ impl LogDatabase {
                         level: level.and_then(Level::from_value),
                         msg: row.get(8)?,
                         fields: fields.as_deref().map(parse_fields),
-                        timestamp: row.get(10)?,
+                        time: row.get(10)?,
                     },
                 })
             })
@@ -286,6 +289,93 @@ impl LogDatabase {
                 source,
             })?;
         Ok(count.max(0) as u64)
+    }
+
+    /// 按筛选条件统计总量、等级分布、去重应用/主机数与分桶数据。
+    ///
+    /// `offset_minutes` 采用 JS `Date#getTimezoneOffset()` 语义，
+    /// 分桶时按 `ingest_time - offset_minutes` 换算成本地时间。
+    pub fn stats_records_filtered(
+        &self,
+        filter: &RecordFilter,
+        bucket: Bucket,
+        offset_minutes: i32,
+    ) -> DbResult<StatsResponse> {
+        let (where_clause, totals_params) = build_filter_clause(filter);
+        let connection = self.connection()?;
+
+        let totals_sql = format!("{STATS_TOTALS_BASE_SQL}\n{where_clause}");
+        let (total, apps, hosts): (i64, i64, i64) = connection
+            .query_row(&totals_sql, params_from_iter(totals_params), |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|source| DatabaseError::DuckDb {
+                context: "统计日志总量失败",
+                source,
+            })?;
+
+        let buckets_sql = STATS_BUCKETS_BASE_SQL
+            .replace("{unit}", bucket.trunc_unit())
+            .replace("{format}", bucket.format());
+        let (_, filter_params) = build_filter_clause(filter);
+        let mut bucket_params: SqlParameters = vec![Box::new(i64::from(offset_minutes))];
+        bucket_params.extend(filter_params);
+        let buckets_sql = format!("{buckets_sql}\n{where_clause}\nGROUP BY 1, 2\nORDER BY 1");
+
+        let mut statement =
+            connection
+                .prepare(&buckets_sql)
+                .map_err(|source| DatabaseError::DuckDb {
+                    context: "准备日志分桶统计失败",
+                    source,
+                })?;
+        let rows = statement
+            .query_map(params_from_iter(bucket_params), |row| {
+                let date: String = row.get(0)?;
+                let level: Option<u8> = row.get(1)?;
+                let count: i64 = row.get(2)?;
+                Ok((date, level, count))
+            })
+            .map_err(|source| DatabaseError::DuckDb {
+                context: "执行日志分桶统计失败",
+                source,
+            })?;
+
+        let mut by_level = LevelCounts::default();
+        let mut buckets: Vec<StatsBucket> = Vec::new();
+        for row in rows {
+            let (date, level, count) = row.map_err(|source| DatabaseError::DuckDb {
+                context: "读取日志分桶统计结果失败",
+                source,
+            })?;
+            let count = count.max(0) as u64;
+            let level = level.and_then(Level::from_value);
+            by_level.add(level, count);
+
+            if let Some(current) = buckets.last_mut()
+                && current.date == date
+            {
+                current.total += count;
+                current.levels.add(level, count);
+                continue;
+            }
+
+            let mut levels = LevelCounts::default();
+            levels.add(level, count);
+            buckets.push(StatsBucket {
+                date,
+                total: count,
+                levels,
+            });
+        }
+
+        Ok(StatsResponse {
+            total: total.max(0) as u64,
+            by_level,
+            apps: apps.max(0) as u64,
+            hosts: hosts.max(0) as u64,
+            buckets,
+        })
     }
 }
 

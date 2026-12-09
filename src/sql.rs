@@ -45,3 +45,21 @@ pub const SELECT_LOGS_ORDER_SQL: &str = "ORDER BY id DESC LIMIT ? OFFSET ?";
 
 /// 统计日志数量的基础语句。
 pub const COUNT_LOGS_BASE_SQL: &str = "SELECT COUNT(*) FROM logs";
+
+/// 统计总量、应用数与主机数的基础语句。
+pub const STATS_TOTALS_BASE_SQL: &str =
+    "SELECT COUNT(*), COUNT(DISTINCT app), COUNT(DISTINCT host) FROM logs";
+
+/// 统计分桶的基础语句模板。
+///
+/// `{unit}` 与 `{format}` 只由 [`crate::model::stats::Bucket`] 的受信任枚举值填充。
+pub const STATS_BUCKETS_BASE_SQL: &str = r#"
+SELECT
+    strftime(
+        date_trunc('{unit}', CAST(ingest_time AS TIMESTAMP) - to_minutes(CAST(? AS INTEGER))),
+        '{format}'
+    ) AS bucket,
+    level,
+    COUNT(*) AS count
+FROM logs
+"#;

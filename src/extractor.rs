@@ -10,7 +10,7 @@ use axum::{
 use crate::{
     database::RecordFilter,
     error::{Error, QueryError},
-    model::log::Level,
+    model::{log::Level, stats::Bucket},
 };
 
 /// 默认页码。
@@ -21,6 +21,13 @@ const DEFAULT_PAGE_SIZE: u32 = 100;
 
 /// 最大每页条数。
 const MAX_PAGE_SIZE: u32 = 500;
+
+/// 统计接口默认时区偏移（分钟）。
+const DEFAULT_OFFSET_MINUTES: i32 = 0;
+
+/// 统计接口允许的最小/最大时区偏移（分钟）。
+const MIN_OFFSET_MINUTES: i32 = -840;
+const MAX_OFFSET_MINUTES: i32 = 720;
 
 /// 日志查询参数。
 #[derive(Debug)]
@@ -118,6 +125,61 @@ impl LogsQuery {
     }
 }
 
+/// 统计接口查询参数。
+#[derive(Debug)]
+pub struct StatsQuery {
+    filter: RecordFilter,
+    bucket: Bucket,
+    offset_minutes: i32,
+}
+
+impl StatsQuery {
+    /// 从原始查询参数构建。
+    ///
+    /// `bucket` 与 `offset` 由本结构解析，其余参数复用 [`LogsQuery`] 的解析逻辑。
+    /// `offset` 采用 JS `Date#getTimezoneOffset()` 语义（UTC - 本地，如 UTC+8 为 `-480`）。
+    pub(crate) fn from_pairs(pairs: Vec<(String, String)>) -> Result<Self, QueryError> {
+        let mut bucket = Bucket::Day;
+        let mut offset_minutes = DEFAULT_OFFSET_MINUTES;
+
+        for (key, value) in &pairs {
+            match key.as_str() {
+                "bucket" => {
+                    bucket = Bucket::parse(value).ok_or_else(|| {
+                        QueryError::Invalid(format!(
+                            "无法识别的 bucket: {value}（可用 hour/day/week/month）"
+                        ))
+                    })?;
+                }
+                "offset" => {
+                    let parsed = value
+                        .parse::<i32>()
+                        .map_err(|_| QueryError::Invalid(format!("offset 必须是整数: {value}")))?;
+                    if !(MIN_OFFSET_MINUTES..=MAX_OFFSET_MINUTES).contains(&parsed) {
+                        return Err(QueryError::Invalid(format!(
+                            "offset 必须在 {MIN_OFFSET_MINUTES}~{MAX_OFFSET_MINUTES} 之间: {parsed}"
+                        )));
+                    }
+                    offset_minutes = parsed;
+                }
+                _ => {}
+            }
+        }
+
+        let filter = RecordFilter::from(LogsQuery::from_pairs(pairs)?);
+        Ok(Self {
+            filter,
+            bucket,
+            offset_minutes,
+        })
+    }
+
+    /// 拆分为筛选条件、分桶粒度与时区偏移。
+    pub fn into_parts(self) -> (RecordFilter, Bucket, i32) {
+        (self.filter, self.bucket, self.offset_minutes)
+    }
+}
+
 impl From<LogsQuery> for RecordFilter {
     fn from(query: LogsQuery) -> Self {
         Self {
@@ -136,6 +198,21 @@ impl From<LogsQuery> for RecordFilter {
 }
 
 impl<S> FromRequestParts<S> for LogsQuery
+where
+    S: Send + Sync,
+{
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let Query(pairs) = Query::<Vec<(String, String)>>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| Error::Query(QueryError::Format))?;
+
+        Self::from_pairs(pairs).map_err(Error::from)
+    }
+}
+
+impl<S> FromRequestParts<S> for StatsQuery
 where
     S: Send + Sync,
 {

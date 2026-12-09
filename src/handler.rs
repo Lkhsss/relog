@@ -10,10 +10,11 @@ use time::OffsetDateTime;
 use crate::{
     database::RecordFilter,
     error::{DatabaseError, Error},
-    extractor::LogsQuery,
+    extractor::{LogsQuery, StatsQuery},
     model::{
         log::{Log, Record, StoredRecord},
         response::{IngestResponse, PageResponse},
+        stats::StatsResponse,
     },
     router::AppState,
 };
@@ -53,6 +54,22 @@ pub async fn count(State(state): State<AppState>, query: LogsQuery) -> Result<Js
         tokio::task::spawn_blocking(move || database.count_records_filtered(&filter)).await??;
 
     Ok(Json(count))
+}
+
+/// 按筛选条件聚合日志统计信息。
+pub async fn stats(
+    State(state): State<AppState>,
+    query: StatsQuery,
+) -> Result<Json<StatsResponse>, Error> {
+    let (filter, bucket, offset_minutes) = query.into_parts();
+    let database = state.db.clone();
+
+    let stats = tokio::task::spawn_blocking(move || {
+        database.stats_records_filtered(&filter, bucket, offset_minutes)
+    })
+    .await??;
+
+    Ok(Json(stats))
 }
 
 /// 接收一条上报日志并写入数据库。

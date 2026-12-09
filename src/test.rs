@@ -25,7 +25,10 @@ mod database {
 
     use crate::{
         database::{LogDatabase, RecordFilter},
-        model::log::{Level, Log, Record, StoredRecord},
+        model::{
+            log::{Level, Log, Record, StoredRecord},
+            stats::Bucket,
+        },
     };
 
     /// 创建唯一的临时数据库路径。
@@ -50,7 +53,7 @@ mod database {
             level: None,
             msg: "test message".to_owned(),
             fields: None,
-            timestamp: None,
+            time: None,
         }
     }
 
@@ -104,7 +107,7 @@ mod database {
                 level: Some(Level::Warn),
                 msg: "request failed".to_owned(),
                 fields: Some(json!({"path": "/api/x", "status": 500})),
-                timestamp: Some("2026-12-07T09:59:00Z".to_owned()),
+                time: Some("2026-12-07T09:59:00Z".to_owned()),
             },
             "10.0.0.1",
             ingest_time,
@@ -131,10 +134,7 @@ mod database {
             record.log.fields.as_ref().unwrap()["path"].as_str(),
             Some("/api/x")
         );
-        assert_eq!(
-            record.log.timestamp.as_deref(),
-            Some("2026-12-07T09:59:00Z")
-        );
+        assert_eq!(record.log.time.as_deref(), Some("2026-12-07T09:59:00Z"));
 
         let second_id = insert_log(&database, sample_log("worker"), "127.0.0.1", ingest_time);
         assert!(second_id > id);
@@ -184,7 +184,7 @@ mod database {
                 level: Some(Level::Info),
                 msg: "first message".to_owned(),
                 fields: Some(json!({"note": "first message"})),
-                timestamp: Some("2024-01-01T09:00:00Z".to_owned()),
+                time: Some("2024-01-01T09:00:00Z".to_owned()),
             },
             "10.0.0.1",
             first_time,
@@ -199,7 +199,7 @@ mod database {
                 level: Some(Level::Error),
                 msg: "second message".to_owned(),
                 fields: Some(json!({"note": "second message"})),
-                timestamp: Some("2024-01-01T10:00:00Z".to_owned()),
+                time: Some("2024-01-01T10:00:00Z".to_owned()),
             },
             "10.0.0.2",
             second_time,
@@ -381,11 +381,117 @@ mod database {
         drop(database);
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn test_stats_records_filtered() {
+        let path = temp_database_path("relog-stats-test");
+        let database = LogDatabase::open(&path).expect("应能打开测试数据库");
+
+        let samples = [
+            (Level::Warn, "nginx", Some("web-01"), "10.0.0.1", (7, 15, 0)),
+            (
+                Level::Error,
+                "nginx",
+                Some("web-02"),
+                "10.0.0.2",
+                (7, 17, 30),
+            ),
+            (Level::Info, "api", Some("web-01"), "10.0.0.3", (8, 3, 0)),
+        ];
+        for (level, app, host, remote_ip, (day, hour, minute)) in samples {
+            insert_log(
+                &database,
+                Log {
+                    source: Some("fluent-bit".to_owned()),
+                    host: host.map(str::to_owned),
+                    app: app.to_owned(),
+                    pid: None,
+                    level: Some(level),
+                    msg: "stats".to_owned(),
+                    fields: None,
+                    time: None,
+                },
+                remote_ip,
+                utc_datetime(2026, Month::December, day, hour, minute, 0),
+            );
+        }
+        insert_log(
+            &database,
+            sample_log("api"),
+            "10.0.0.4",
+            utc_datetime(2026, Month::December, 8, 4, 0, 0),
+        );
+
+        let stats = database
+            .stats_records_filtered(&RecordFilter::default(), Bucket::Day, -480)
+            .expect("应能统计日志");
+
+        assert_eq!(stats.total, 4);
+        assert_eq!(stats.apps, 2);
+        assert_eq!(stats.hosts, 2);
+        assert_eq!(stats.by_level.warn, 1);
+        assert_eq!(stats.by_level.error, 1);
+        assert_eq!(stats.by_level.info, 1);
+        assert_eq!(stats.by_level.unknown, 1);
+        assert_eq!(stats.by_level.total(), 4);
+
+        assert_eq!(stats.buckets.len(), 2);
+        assert_eq!(stats.buckets[0].date, "2026-12-07");
+        assert_eq!(stats.buckets[0].total, 1);
+        assert_eq!(stats.buckets[0].levels.warn, 1);
+        assert_eq!(stats.buckets[1].date, "2026-12-08");
+        assert_eq!(stats.buckets[1].total, 3);
+        assert_eq!(stats.buckets[1].levels.error, 1);
+        assert_eq!(stats.buckets[1].levels.info, 1);
+        assert_eq!(stats.buckets[1].levels.unknown, 1);
+
+        let hourly = database
+            .stats_records_filtered(&RecordFilter::default(), Bucket::Hour, -480)
+            .expect("应能按小时统计");
+        assert_eq!(hourly.buckets[0].date, "2026-12-07T23:00:00");
+        assert_eq!(hourly.buckets[1].date, "2026-12-08T01:00:00");
+
+        let weekly = database
+            .stats_records_filtered(&RecordFilter::default(), Bucket::Week, -480)
+            .expect("应能按周统计");
+        assert_eq!(weekly.buckets.len(), 1);
+        assert_eq!(weekly.buckets[0].date, "2026-12-07");
+        assert_eq!(weekly.buckets[0].total, 4);
+
+        let monthly = database
+            .stats_records_filtered(&RecordFilter::default(), Bucket::Month, -480)
+            .expect("应能按月统计");
+        assert_eq!(monthly.buckets.len(), 1);
+        assert_eq!(monthly.buckets[0].date, "2026-12");
+
+        let filtered = database
+            .stats_records_filtered(
+                &RecordFilter {
+                    level: vec![Level::Warn as u8],
+                    ..RecordFilter::default()
+                },
+                Bucket::Day,
+                -480,
+            )
+            .expect("应能按筛选条件统计");
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.apps, 1);
+        assert_eq!(filtered.hosts, 1);
+        assert_eq!(filtered.by_level.warn, 1);
+        assert_eq!(filtered.buckets.len(), 1);
+
+        drop(database);
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 #[cfg(test)]
 mod extractor {
-    use crate::{database::RecordFilter, extractor::LogsQuery};
+    use crate::{
+        database::RecordFilter,
+        extractor::{LogsQuery, StatsQuery},
+        model::{log::Level, stats::Bucket},
+    };
 
     #[test]
     fn test_multi_value_query_parameters() {
@@ -434,6 +540,53 @@ mod extractor {
             .expect_err("非法 level 应返回错误");
 
         assert!(error.to_string().contains("level"));
+    }
+
+    #[test]
+    fn test_stats_defaults() {
+        let (filter, bucket, offset) = StatsQuery::from_pairs(Vec::new())
+            .expect("统计默认参数应可用")
+            .into_parts();
+
+        assert_eq!(bucket, Bucket::Day);
+        assert_eq!(offset, 0);
+        assert!(filter.level.is_empty());
+        assert!(filter.start.is_none());
+        assert!(filter.end.is_none());
+    }
+
+    #[test]
+    fn test_stats_bucket_offset_and_filters() {
+        let (filter, bucket, offset) = StatsQuery::from_pairs(vec![
+            ("bucket".to_owned(), "HOUR".to_owned()),
+            ("offset".to_owned(), "-480".to_owned()),
+            ("level".to_owned(), "warn".to_owned()),
+            ("app".to_owned(), "nginx".to_owned()),
+            ("start".to_owned(), "2026-12-07T00:00:00Z".to_owned()),
+        ])
+        .expect("统计参数应能解析")
+        .into_parts();
+
+        assert_eq!(bucket, Bucket::Hour);
+        assert_eq!(offset, -480);
+        assert_eq!(filter.level, vec![Level::Warn as u8]);
+        assert_eq!(filter.app, vec!["nginx".to_owned()]);
+        assert_eq!(filter.start.as_deref(), Some("2026-12-07T00:00:00Z"));
+    }
+
+    #[test]
+    fn test_stats_invalid_bucket_and_offset() {
+        let error = StatsQuery::from_pairs(vec![("bucket".to_owned(), "year".to_owned())])
+            .expect_err("非法 bucket 应返回错误");
+        assert!(error.to_string().contains("bucket"));
+
+        let error = StatsQuery::from_pairs(vec![("offset".to_owned(), "abc".to_owned())])
+            .expect_err("非整数 offset 应返回错误");
+        assert!(error.to_string().contains("offset"));
+
+        let error = StatsQuery::from_pairs(vec![("offset".to_owned(), "900".to_owned())])
+            .expect_err("越界 offset 应返回错误");
+        assert!(error.to_string().contains("offset"));
     }
 }
 
@@ -530,9 +683,14 @@ mod router {
         response::Response,
     };
     use serde_json::{Value, json};
+    use time::{Date, Month, PrimitiveDateTime, Time};
     use tower::ServiceExt;
 
-    use crate::{database::LogDatabase, router};
+    use crate::{
+        database::LogDatabase,
+        model::log::{Level, Log, Record},
+        router,
+    };
 
     fn temp_database_path(prefix: &str) -> PathBuf {
         let unique = SystemTime::now()
@@ -665,6 +823,69 @@ mod router {
 
         let response = app.oneshot(request).await.expect("请求应返回响应");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        drop(database);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_stats_endpoint() {
+        let path = temp_database_path("relog-router-stats-test");
+        let database = LogDatabase::open(&path).expect("应能打开测试数据库");
+        let ingest_time = PrimitiveDateTime::new(
+            Date::from_calendar_date(2026, Month::December, 7).expect("日期应合法"),
+            Time::from_hms(15, 0, 0).expect("时间应合法"),
+        )
+        .assume_utc();
+        database
+            .insert_record(&Record::new(
+                Log {
+                    source: Some("fluent-bit".to_owned()),
+                    host: Some("web-01".to_owned()),
+                    app: "nginx".to_owned(),
+                    pid: None,
+                    level: Some(Level::Warn),
+                    msg: "stats".to_owned(),
+                    fields: None,
+                    time: None,
+                },
+                ingest_time,
+                "10.0.0.1".to_owned(),
+            ))
+            .expect("应能写入测试日志");
+
+        let app = app(database.clone());
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(
+                    "/api/stats?start=2026-12-07T00:00:00Z&end=2026-12-09T00:00:00Z&bucket=day&offset=-480",
+                )
+                .body(Body::empty())
+                .expect("应能构造请求"),
+            )
+            .await
+            .expect("统计请求应成功");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let value = body_json(response).await;
+        assert_eq!(value["total"].as_u64(), Some(1));
+        assert_eq!(value["apps"].as_u64(), Some(1));
+        assert_eq!(value["hosts"].as_u64(), Some(1));
+        assert_eq!(value["by_level"]["warn"].as_u64(), Some(1));
+        assert!(value["by_level"].get("fatal").is_none());
+        assert_eq!(value["buckets"][0]["date"], "2026-12-07");
+        assert_eq!(value["buckets"][0]["total"].as_u64(), Some(1));
+        assert_eq!(value["buckets"][0]["levels"]["warn"].as_u64(), Some(1));
+
+        for uri in ["/api/stats?bucket=year", "/api/stats?offset=900"] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(uri).body(Body::empty()).expect("应能构造请求"))
+                .await
+                .expect("请求应返回响应");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
 
         drop(database);
         let _ = std::fs::remove_file(&path);

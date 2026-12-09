@@ -33,7 +33,7 @@ pub struct Log {
     pub fields: Option<Value>,
     /// 发送端声称的时间。
     #[serde(default)]
-    pub timestamp: Option<String>,
+    pub time: Option<String>,
 }
 
 /// 用于写入数据库的条目。
@@ -220,7 +220,7 @@ mod tests {
         assert_eq!(log.level, Some(Level::Info));
         assert_eq!(log.msg, "request failed");
         assert_eq!(log.fields.as_ref().unwrap()["status"].as_u64(), Some(200));
-        assert_eq!(log.timestamp.as_deref(), Some("2026-12-07T10:00:00Z"));
+        assert_eq!(log.time.as_deref(), Some("2026-12-07T10:00:00Z"));
     }
 
     #[test]
@@ -234,7 +234,7 @@ mod tests {
         assert!(log.level.is_none());
         assert_eq!(log.msg, "ok");
         assert!(log.fields.is_none());
-        assert!(log.timestamp.is_none());
+        assert!(log.time.is_none());
     }
 
     #[test]
