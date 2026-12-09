@@ -15,7 +15,18 @@ CREATE TABLE IF NOT EXISTS logs (
     ingest_time VARCHAR NOT NULL,
     remote_ip VARCHAR NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS settings (
+    setting_key VARCHAR PRIMARY KEY,
+    setting_value VARCHAR NOT NULL
+);
 "#;
+
+/// 读取单个配置项。
+pub const SELECT_SETTING_SQL: &str = "SELECT setting_value FROM settings WHERE setting_key = ?";
+
+/// 仅在配置项不存在时写入，避免并发启动时互相覆盖。
+pub const INSERT_SETTING_IF_ABSENT_SQL: &str = "INSERT INTO settings (setting_key, setting_value) VALUES (?, ?) ON CONFLICT (setting_key) DO NOTHING";
 
 /// 写入一条日志记录（`ingest_time` 为 RFC 3339 字符串）。
 pub const INSERT_LOG_SQL: &str = r#"

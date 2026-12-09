@@ -1,0 +1,15 @@
+.git
+.gitignore
+.github
+.gitea
+target
+data
+Dockerfile
+.dockerignore
+README.md
+renovate.json
+
+# 前端依赖与产物在镜像内重新生成
+template/node_modules
+template/dist
+template/.vscode

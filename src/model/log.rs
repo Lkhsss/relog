@@ -209,7 +209,7 @@ mod tests {
     #[test]
     fn test_log_deserialization() {
         let log: Log = serde_json::from_str(
-            r#"{"source":"fluent-bit","host":"node-1","app":"nginx","pid":"1","level":"info","msg":"request failed","fields":{"status":200},"timestamp":"2026-12-07T10:00:00Z"}"#,
+            r#"{"source":"fluent-bit","host":"node-1","app":"nginx","pid":"1","level":"info","msg":"request failed","fields":{"status":200},"time":"2026-12-07T10:00:00Z"}"#,
         )
         .expect("应能反序列化日志");
 

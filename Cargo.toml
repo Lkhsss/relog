@@ -15,6 +15,9 @@ thiserror = "2.0.21"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.157"
 time = { version = "0.3.55", features = ["formatting"] }
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
+subtle = "2.6.1"
+getrandom = { version = "0.4.4", features = ["std", "sys_rng"] }
 
 [build-dependencies]
 memory-serve = "=2.4.0"

@@ -12,6 +12,36 @@ cargo run
 - 面板地址：<http://127.0.0.1:8080>（debug 构建监听 `127.0.0.1`，release 构建监听 `0.0.0.0`）
 - 数据库文件：`./data/relog.duckdb`
 
+## 鉴权配置
+
+登录接口为 `POST /api/login`，通过 Cookie 下发 JWT，受保护接口需要携带该 Cookie。
+
+| 环境变量 | 必需 | 说明 |
+| --- | --- | --- |
+| `RELOG_USERNAME` | 是 | 登录用户名 |
+| `RELOG_PASSWORD` | 是 | 登录密码 |
+| `RELOG_JWT_SECRET` | 否 | 指定 JWT 密钥（至少 32 字节）；不设置时首次启动随机生成并保存在数据库 `settings` 表中 |
+
+`POST /api/logs` 保持公开，供 fluent-bit 等采集端直接上报。
+
+## Docker
+
+```bash
+docker build -t relog .
+docker run -d --name relog \
+  -p 8080:8080 \
+  -e RELOG_USERNAME=admin \
+  -e RELOG_PASSWORD='change-me' \
+  -v "$PWD/data:/app/data" \
+  relog
+```
+
+- 镜像为多阶段构建：前端在 `node` 阶段由 pnpm 构建，产物 `template/dist` 由 Rust 的 `build.rs`
+  通过 memory-serve 嵌入二进制，运行镜像只包含二进制与 `data` 目录。
+- 容器以 UID `10001` 的非 root 用户运行，挂载的 `data` 目录需对该用户可写。
+- 推送 `main` 分支或 `v*` 标签时，[Docker-build.yml](.github/workflows/Docker-build.yml)
+  会构建并推送 `ghcr.io/<owner>/<repo>` 镜像（PR 仅构建验证，不推送）。
+
 ## 数据模型
 
 上报的一条日志：

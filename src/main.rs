@@ -4,6 +4,7 @@ use tracing::{Level, info, span};
 
 use crate::{constant::DASH_PORT, error::Error};
 
+pub mod auth;
 pub mod constant;
 pub mod database;
 pub mod error;
@@ -24,8 +25,10 @@ async fn main() -> Result<(), Error> {
     let _enter = span.enter();
 
     // ---------------- 数据库 ----------------
+    let db = database::LogDatabase::new()?;
     let app_state = router::AppState {
-        db: database::LogDatabase::new()?,
+        auth: auth::AuthConfig::from_env(&db)?,
+        db,
     };
 
     // ---------------- HTTP 面板服务（axum） ----------------

@@ -679,7 +679,7 @@ mod router {
         Router,
         body::{Body, to_bytes},
         extract::ConnectInfo,
-        http::{Request, StatusCode},
+        http::{HeaderValue, Request, StatusCode, header::SET_COOKIE},
         response::Response,
     };
     use serde_json::{Value, json};
@@ -687,10 +687,15 @@ mod router {
     use tower::ServiceExt;
 
     use crate::{
+        auth::AuthConfig,
         database::LogDatabase,
         model::log::{Level, Log, Record},
         router,
     };
+
+    const TEST_USER: &str = "tester";
+    const TEST_PASSWORD: &str = "tester-password";
+    const TEST_SECRET: &str = "router-test-secret-with-at-least-32-bytes";
 
     fn temp_database_path(prefix: &str) -> PathBuf {
         let unique = SystemTime::now()
@@ -703,8 +708,21 @@ mod router {
         path
     }
 
+    fn auth_config() -> AuthConfig {
+        AuthConfig::new(TEST_USER, TEST_PASSWORD, TEST_SECRET).expect("鉴权配置应有效")
+    }
+
     fn app(database: LogDatabase) -> Router {
-        router::builder(router::AppState { db: database })
+        router::builder(router::AppState {
+            db: database,
+            auth: auth_config(),
+        })
+    }
+
+    /// 构造已登录请求使用的 Cookie 头。
+    fn auth_cookie() -> HeaderValue {
+        let token = auth_config().issue_token(TEST_USER).expect("应能创建令牌");
+        HeaderValue::try_from(format!("relog_token={token}")).expect("Cookie 应合法")
     }
 
     async fn body_json(response: Response) -> Value {
@@ -748,6 +766,7 @@ mod router {
             .clone()
             .oneshot(
                 Request::get("/api/logs?level=warn&app=nginx&host=web-01&msg=request")
+                    .header("cookie", auth_cookie())
                     .body(Body::empty())
                     .expect("应能构造请求"),
             )
@@ -773,6 +792,7 @@ mod router {
         let response = app
             .oneshot(
                 Request::get("/api/count?level=warn")
+                    .header("cookie", auth_cookie())
                     .body(Body::empty())
                     .expect("应能构造请求"),
             )
@@ -861,6 +881,7 @@ mod router {
                 Request::get(
                     "/api/stats?start=2026-12-07T00:00:00Z&end=2026-12-09T00:00:00Z&bucket=day&offset=-480",
                 )
+                .header("cookie", auth_cookie())
                 .body(Body::empty())
                 .expect("应能构造请求"),
             )
@@ -881,11 +902,153 @@ mod router {
         for uri in ["/api/stats?bucket=year", "/api/stats?offset=900"] {
             let response = app
                 .clone()
-                .oneshot(Request::get(uri).body(Body::empty()).expect("应能构造请求"))
+                .oneshot(
+                    Request::get(uri)
+                        .header("cookie", auth_cookie())
+                        .body(Body::empty())
+                        .expect("应能构造请求"),
+                )
                 .await
                 .expect("请求应返回响应");
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
+
+        drop(database);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_spa_fallback_serves_index_and_keeps_api_404() {
+        let path = temp_database_path("relog-router-spa-test");
+        let database = LogDatabase::open(&path).expect("应能打开测试数据库");
+        let app = app(database.clone());
+
+        // history 路由的深链接回退到 index.html
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/log")
+                    .body(Body::empty())
+                    .expect("应能构造请求"),
+            )
+            .await
+            .expect("请求应返回响应");
+        assert_eq!(response.status(), StatusCode::OK);
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(content_type.starts_with("text/html"));
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("应能读取响应体");
+        assert!(String::from_utf8_lossy(&body).contains("<div id=\"app\">"));
+
+        // 未匹配的 API 路径仍返回 404，不会被 SPA 回退
+        let response = app
+            .oneshot(
+                Request::get("/api/unknown")
+                    .body(Body::empty())
+                    .expect("应能构造请求"),
+            )
+            .await
+            .expect("请求应返回响应");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        drop(database);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_login_and_protected_routes() {
+        let path = temp_database_path("relog-router-auth-test");
+        let database = LogDatabase::open(&path).expect("应能打开测试数据库");
+        let app = app(database.clone());
+
+        // 未登录访问受保护接口应返回 401
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/api/count")
+                    .body(Body::empty())
+                    .expect("应能构造请求"),
+            )
+            .await
+            .expect("请求应返回响应");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // 凭证错误应返回 401
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "username": TEST_USER, "password": "wrong" }).to_string(),
+                    ))
+                    .expect("应能构造请求"),
+            )
+            .await
+            .expect("请求应返回响应");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // 登录成功后返回 HttpOnly 的令牌 Cookie
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "username": TEST_USER, "password": TEST_PASSWORD }).to_string(),
+                    ))
+                    .expect("应能构造请求"),
+            )
+            .await
+            .expect("登录请求应成功");
+        assert_eq!(response.status(), StatusCode::OK);
+        let set_cookie = response
+            .headers()
+            .get(SET_COOKIE)
+            .expect("登录响应应设置 Cookie")
+            .to_str()
+            .expect("Cookie 应为 ASCII");
+        assert!(set_cookie.contains("relog_token="));
+        assert!(set_cookie.contains("HttpOnly"));
+        let cookie = set_cookie.split(';').next().expect("Cookie 应包含键值对");
+
+        // 携带 Cookie 后可以访问受保护接口
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/api/auth")
+                    .header("cookie", cookie)
+                    .body(Body::empty())
+                    .expect("应能构造请求"),
+            )
+            .await
+            .expect("请求应返回响应");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["authenticated"], true);
+
+        // 退出登录会清除 Cookie
+        let response = app
+            .oneshot(
+                Request::post("/api/logout")
+                    .body(Body::empty())
+                    .expect("应能构造请求"),
+            )
+            .await
+            .expect("请求应返回响应");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let clear_cookie = response
+            .headers()
+            .get(SET_COOKIE)
+            .expect("退出响应应清除 Cookie")
+            .to_str()
+            .expect("Cookie 应为 ASCII");
+        assert!(clear_cookie.contains("Max-Age=0"));
 
         drop(database);
         let _ = std::fs::remove_file(&path);

@@ -127,13 +127,40 @@ impl LogDatabase {
         })
     }
 
-    /// 创建 `logs` 表与自增序列。
+    /// 创建 `logs`、`settings` 表与自增序列。
     fn init_schema(&self) -> DbResult<()> {
         let connection = self.connection()?;
         connection
             .execute_batch(INIT_SQL)
             .map_err(|source| DatabaseError::DuckDb {
-                context: "初始化 logs 表失败",
+                context: "初始化数据库表失败",
+                source,
+            })?;
+        Ok(())
+    }
+
+    /// 读取配置项，不存在时返回 `None`。
+    pub fn get_setting(&self, key: &str) -> DbResult<Option<String>> {
+        let connection = self.connection()?;
+        connection
+            .query_row(SELECT_SETTING_SQL, params![key], |row| row.get(0))
+            .map(Some)
+            .or_else(|source| match source {
+                duckdb::Error::QueryReturnedNoRows => Ok(None),
+                source => Err(DatabaseError::DuckDb {
+                    context: "读取配置项失败",
+                    source,
+                }),
+            })
+    }
+
+    /// 仅在配置项不存在时写入。
+    pub fn insert_setting_if_absent(&self, key: &str, value: &str) -> DbResult<()> {
+        let connection = self.connection()?;
+        connection
+            .execute(INSERT_SETTING_IF_ABSENT_SQL, params![key, value])
+            .map_err(|source| DatabaseError::DuckDb {
+                context: "初始化配置项失败",
                 source,
             })?;
         Ok(())

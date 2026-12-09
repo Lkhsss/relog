@@ -21,6 +21,18 @@ pub enum Error {
     #[error(transparent)]
     Database(#[from] DatabaseError),
 
+    /// 配置错误。
+    #[error("配置错误: {0}")]
+    Configuration(String),
+
+    /// JWT 签发或校验错误。
+    #[error("JWT 错误: {0}")]
+    Jwt(#[from] jsonwebtoken::errors::Error),
+
+    /// HTTP 响应头构造错误。
+    #[error("HTTP 响应头错误: {0}")]
+    Header(#[from] axum::http::header::InvalidHeaderValue),
+
     /// IO 错误。
     #[error("IO 错误: {0}")]
     Io(#[from] std::io::Error),
@@ -34,7 +46,12 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let status = match &self {
             Self::Query(_) | Self::Validation(_) => StatusCode::BAD_REQUEST,
-            Self::Database(_) | Self::Io(_) | Self::Join(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Database(_)
+            | Self::Configuration(_)
+            | Self::Jwt(_)
+            | Self::Header(_)
+            | Self::Io(_)
+            | Self::Join(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
 
         if status.is_server_error() {
