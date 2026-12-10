@@ -23,20 +23,23 @@ FROM rust:1.100-bookworm AS builder
 
 WORKDIR /build
 
-COPY Cargo.toml Cargo.lock ./
-# 先用占位源码编译依赖（DuckDB 从源码编译，很慢），让依赖层独立缓存
+COPY Cargo.toml Cargo.lock build.rs ./
+# 用真实 build.rs 预编译依赖（DuckDB 从源码编译，很慢），让依赖层可以复用。
+# template/dist 先留空，真实前端产物在下一步拷入。
 RUN mkdir -p src template/dist \
  && printf 'fn main() {}\n' > src/main.rs \
- && printf 'fn main() {}\n' > build.rs \
  && cargo build --release --locked \
- && rm -rf src build.rs template
+ && rm -rf src
 
-COPY build.rs ./
 COPY src ./src
 # 前端产物会被 build.rs 通过 memory-serve 嵌入二进制
 COPY --from=frontend /build/template/dist ./template/dist
 
-RUN cargo build --release --locked \
+# COPY 会保留原文件 mtime，cargo 可能因此认为构建脚本仍是最新的，
+# 从而复用占位阶段的 out/memory_serve_assets.rs（空资源列表）。
+# 先清掉本包的构建产物（依赖缓存保留）再重新编译，确保前端产物真正被嵌入。
+RUN cargo clean -p relog --release \
+ && cargo build --release --locked \
  && install -Dm755 target/release/relog /out/relog \
  && rm -rf target
 
