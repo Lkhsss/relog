@@ -356,6 +356,29 @@ function fmtFullTime(value: unknown): string {
   )}:${pad(date.getMinutes())}:${pad(date.getSeconds())} 本地时间`
 }
 
+// 获取本地时区，带时区
+function toLocalISOString(value: unknown): string {
+  if (!value) return ''
+  const date = value instanceof Date ? value : new Date(String(value))
+  const pad = (n: number, len = 2) => String(Math.abs(n)).padStart(len, '0')
+
+  const year = date.getFullYear()
+  const month = pad(date.getMonth() + 1)
+  const day = pad(date.getDate())
+  const hour = pad(date.getHours())
+  const minute = pad(date.getMinutes())
+  const second = pad(date.getSeconds())
+
+  // getTimezoneOffset() 返回「本地与 UTC 的分钟差」，且符号相反：
+  // 东八区返回 -480，需要取反
+  const offsetMin = -date.getTimezoneOffset()
+  const sign = offsetMin >= 0 ? '+' : '-'
+  const offsetHour = pad(Math.floor(Math.abs(offsetMin) / 60))
+  const offsetMinute = pad(Math.abs(offsetMin) % 60)
+
+  return `${year}-${month}-${day}T${hour}:${minute}:${second}${sign}${offsetHour}:${offsetMinute}`
+}
+
 function fmtFields(fields: Log['fields']): string {
   if (!fields) return '-'
   try {
@@ -404,13 +427,13 @@ const POP_PRESET =
       <table class="w-full min-w-324 table-fixed border-collapse text-sm">
         <thead class="sticky top-0 z-10 rounded-t-xl bg-white/85 backdrop-blur">
           <tr class="select-none">
-            <th :class="[TH, 'w-44 whitespace-nowrap']">Time</th>
-            <th :class="[TH, 'w-20']">Level</th>
+            <th :class="[TH, 'w-46 whitespace-nowrap']">Time</th>
+            <th :class="[TH, 'w-18']">Level</th>
             <th :class="[TH, 'w-28']">Source</th>
             <th :class="[TH, 'w-32']">Host</th>
             <th :class="[TH, 'w-28']">App</th>
-            <th :class="[TH, 'w-16']">PID</th>
-            <th :class="[TH, 'w-32']">Remote IP</th>
+            <th :class="[TH, 'w-18']">PID</th>
+            <th :class="[TH, 'w-22']">Remote IP</th>
             <th :class="TH">Message</th>
             <th :class="[TH, 'w-72']">Fields</th>
           </tr>
@@ -651,7 +674,7 @@ const POP_PRESET =
             class="border-t border-black/5 align-top transition-colors hover:bg-black/3"
           >
             <td :class="[TD, 'whitespace-nowrap font-mono text-xs text-text-muted']">
-              <span :title="fmtFullTime(rowTime(row))">{{ fmtTime(rowTime(row)) }}</span>
+              <span>{{ toLocalISOString(rowTime(row)) }}</span>
             </td>
 
             <td :class="TD">
@@ -663,8 +686,12 @@ const POP_PRESET =
               </span>
             </td>
 
-            <td :class="[TD, 'truncate text-text-muted']">{{ fmtText(row.log.source) }}</td>
-            <td :class="[TD, 'truncate text-text-muted']">{{ fmtText(row.log.host) }}</td>
+            <td :class="[TD, 'truncate text-text-muted']" :title="fmtText(row.log.source)">
+              {{ fmtText(row.log.source) }}
+            </td>
+            <td :class="[TD, 'truncate text-text-muted']" :title="fmtText(row.log.host)">
+              {{ fmtText(row.log.host) }}
+            </td>
             <td :class="[TD, 'truncate text-text-hover']">{{ fmtText(row.log.app) }}</td>
             <td :class="[TD, 'truncate text-xs tabular-nums text-text-muted']">
               {{ fmtText(row.log.pid) }}
@@ -674,7 +701,7 @@ const POP_PRESET =
               {{ fmtText(row.remote_ip) }}
             </td>
 
-            <td :class="[TD, 'whitespace-pre-wrap wrap-break-word text-text-hover']">
+            <td :class="[TD, 'truncate text-text-hover']" :title="fmtText(row.log.msg)">
               {{ fmtText(row.log.msg) }}
             </td>
 
