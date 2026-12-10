@@ -5,7 +5,7 @@ use axum::{
     body::Body,
     extract::{Request, State},
     http::{
-        HeaderValue, StatusCode,
+        HeaderMap, HeaderValue, StatusCode,
         header::{COOKIE, SET_COOKIE},
     },
     middleware::Next,
@@ -28,6 +28,8 @@ pub struct AuthConfig {
     username: String,
     password: String,
     secret: Vec<u8>,
+    /// 是否给 Cookie 加 `Secure`；`None` 表示按请求协议自动判断。
+    cookie_secure: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -53,16 +55,23 @@ impl AuthConfig {
     pub fn from_env(db: &LogDatabase) -> Result<Self, Error> {
         let username = required_env("RELOG_USERNAME")?;
         let password = required_env("RELOG_PASSWORD")?;
+        let cookie_secure = env::var("RELOG_COOKIE_SECURE")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| parse_bool("RELOG_COOKIE_SECURE", &value))
+            .transpose()?;
 
-        if let Some(secret) = env::var("RELOG_JWT_SECRET")
+        let secret = match env::var("RELOG_JWT_SECRET")
             .ok()
             .filter(|secret| !secret.is_empty())
         {
-            return Self::new(&username, &password, &secret);
-        }
+            Some(secret) => secret,
+            None => load_or_create_secret(db)?,
+        };
 
-        let secret = load_or_create_secret(db)?;
-        Self::new(&username, &password, &secret)
+        let mut auth = Self::new(&username, &password, &secret)?;
+        auth.cookie_secure = cookie_secure;
+        Ok(auth)
     }
 
     pub fn new(username: &str, password: &str, secret: &str) -> Result<Self, Error> {
@@ -81,6 +90,7 @@ impl AuthConfig {
             username: username.to_owned(),
             password: password.to_owned(),
             secret: secret.as_bytes().to_vec(),
+            cookie_secure: None,
         })
     }
 
@@ -118,15 +128,46 @@ impl AuthConfig {
             .is_ok_and(|data| data.claims.sub == self.username)
     }
 
-    fn cookie_header(&self, token: &str) -> Result<HeaderValue, Error> {
-        let secure = if cfg!(debug_assertions) {
-            ""
-        } else {
-            "; Secure"
-        };
+    /// 判断本次请求是否需要 `Secure` Cookie。
+    ///
+    /// 显式配置优先；未配置时按请求协议判断：直连 HTTP 不加 `Secure`
+    /// （否则浏览器会直接丢弃 Cookie），反向代理转发 `X-Forwarded-Proto: https` 时才加。
+    fn secure_cookie(&self, headers: &HeaderMap) -> bool {
+        self.cookie_secure
+            .unwrap_or_else(|| request_is_https(headers))
+    }
+
+    fn cookie_header(&self, token: &str, secure: bool) -> Result<HeaderValue, Error> {
+        let secure_flag = if secure { "; Secure" } else { "" };
         Ok(HeaderValue::try_from(format!(
-            "{TOKEN_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/api; Max-Age={TOKEN_TTL_SECONDS}{secure}"
+            "{TOKEN_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/api; Max-Age={TOKEN_TTL_SECONDS}{secure_flag}"
         ))?)
+    }
+
+    fn clear_cookie_header(&self, secure: bool) -> Result<HeaderValue, Error> {
+        let secure_flag = if secure { "; Secure" } else { "" };
+        Ok(HeaderValue::try_from(format!(
+            "{TOKEN_COOKIE}=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT{secure_flag}"
+        ))?)
+    }
+}
+
+/// 请求是否经由 HTTPS 到达（直连 TLS 或反向代理转发）。
+fn request_is_https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+}
+
+fn parse_bool(name: &str, value: &str) -> Result<bool, Error> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(Error::Configuration(format!(
+            "{name} 取值无效：{other}（可用 true/false）"
+        ))),
     }
 }
 
@@ -169,6 +210,7 @@ fn cookie_token(cookie: &str) -> Option<&str> {
 
 pub async fn login(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(credentials): Json<LoginRequest>,
 ) -> Result<Response, Error> {
     if !state
@@ -179,25 +221,20 @@ pub async fn login(
     }
 
     let token = state.auth.issue_token(&credentials.username)?;
+    let secure = state.auth.secure_cookie(&headers);
     let mut response = Json(AuthStatus {
         authenticated: true,
     })
     .into_response();
     response
         .headers_mut()
-        .insert(SET_COOKIE, state.auth.cookie_header(&token)?);
+        .insert(SET_COOKIE, state.auth.cookie_header(&token, secure)?);
     Ok(response)
 }
 
-pub async fn logout() -> Result<Response, Error> {
-    let secure = if cfg!(debug_assertions) {
-        ""
-    } else {
-        "; Secure"
-    };
-    let cookie = HeaderValue::try_from(format!(
-        "{TOKEN_COOKIE}=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT{secure}"
-    ))?;
+pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, Error> {
+    let secure = state.auth.secure_cookie(&headers);
+    let cookie = state.auth.clear_cookie_header(secure)?;
     let mut response = StatusCode::NO_CONTENT.into_response();
     response.headers_mut().insert(SET_COOKIE, cookie);
     Ok(response)
@@ -226,6 +263,8 @@ pub async fn require_auth(
 
 #[cfg(test)]
 mod tests {
+    use axum::http::{HeaderMap, HeaderValue};
+
     use super::{AuthConfig, cookie_token, load_or_create_secret};
     use crate::database::LogDatabase;
 
@@ -282,5 +321,55 @@ mod tests {
     fn duplicate_or_missing_cookie_token_is_rejected() {
         assert_eq!(cookie_token("other=value"), None);
         assert_eq!(cookie_token("relog_token=first; relog_token=second"), None);
+    }
+
+    #[test]
+    fn secure_flag_follows_request_scheme_by_default() {
+        let auth = AuthConfig::new("user", "password", SECRET).expect("鉴权配置应有效");
+        let token = auth.issue_token("user").expect("应能创建令牌");
+
+        // 直连 HTTP：Cookie 不能带 Secure，否则浏览器会丢弃
+        let plain = auth
+            .cookie_header(&token, auth.secure_cookie(&HeaderMap::new()))
+            .expect("Cookie 应合法");
+        assert!(
+            !plain
+                .to_str()
+                .expect("Cookie 应为 ASCII")
+                .contains("Secure")
+        );
+
+        // 反向代理声明 HTTPS：带上 Secure
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        let secure = auth
+            .cookie_header(&token, auth.secure_cookie(&headers))
+            .expect("Cookie 应合法");
+        assert!(
+            secure
+                .to_str()
+                .expect("Cookie 应为 ASCII")
+                .contains("; Secure")
+        );
+
+        // 显式配置优先于请求协议
+        let mut forced = AuthConfig::new("user", "password", SECRET).expect("鉴权配置应有效");
+        forced.cookie_secure = Some(false);
+        let cookie = forced
+            .cookie_header(&token, forced.secure_cookie(&headers))
+            .expect("Cookie 应合法");
+        assert!(
+            !cookie
+                .to_str()
+                .expect("Cookie 应为 ASCII")
+                .contains("Secure")
+        );
+    }
+
+    #[test]
+    fn invalid_cookie_secure_value_is_rejected() {
+        assert!(super::parse_bool("RELOG_COOKIE_SECURE", "  true ").expect("true 应合法"));
+        assert!(!super::parse_bool("RELOG_COOKIE_SECURE", "off").expect("off 应合法"));
+        assert!(super::parse_bool("RELOG_COOKIE_SECURE", "maybe").is_err());
     }
 }

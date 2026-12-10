@@ -918,6 +918,57 @@ mod router {
     }
 
     #[tokio::test]
+    async fn test_login_sets_secure_cookie_only_over_https() {
+        let path = temp_database_path("relog-router-cookie-test");
+        let database = LogDatabase::open(&path).expect("应能打开测试数据库");
+        let app = app(database.clone());
+        let payload = json!({ "username": TEST_USER, "password": TEST_PASSWORD }).to_string();
+
+        // 直连 HTTP：Cookie 不带 Secure，否则浏览器不会保存
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.clone()))
+                    .expect("应能构造请求"),
+            )
+            .await
+            .expect("登录请求应成功");
+        let cookie = response
+            .headers()
+            .get(SET_COOKIE)
+            .expect("登录响应应设置 Cookie")
+            .to_str()
+            .expect("Cookie 应为 ASCII")
+            .to_owned();
+        assert!(!cookie.contains("Secure"));
+
+        // 反向代理声明 HTTPS：Cookie 带 Secure
+        let response = app
+            .oneshot(
+                Request::post("/api/login")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-proto", "https")
+                    .body(Body::from(payload))
+                    .expect("应能构造请求"),
+            )
+            .await
+            .expect("登录请求应成功");
+        let cookie = response
+            .headers()
+            .get(SET_COOKIE)
+            .expect("登录响应应设置 Cookie")
+            .to_str()
+            .expect("Cookie 应为 ASCII")
+            .to_owned();
+        assert!(cookie.contains("; Secure"));
+
+        drop(database);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn test_spa_fallback_serves_index_and_keeps_api_404() {
         let path = temp_database_path("relog-router-spa-test");
         let database = LogDatabase::open(&path).expect("应能打开测试数据库");

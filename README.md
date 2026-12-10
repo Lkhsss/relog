@@ -21,6 +21,11 @@ cargo run
 | `RELOG_USERNAME` | 是 | 登录用户名 |
 | `RELOG_PASSWORD` | 是 | 登录密码 |
 | `RELOG_JWT_SECRET` | 否 | 指定 JWT 密钥（至少 32 字节）；不设置时首次启动随机生成并保存在数据库 `settings` 表中 |
+| `RELOG_COOKIE_SECURE` | 否 | Cookie 是否带 `Secure`；缺省时按请求协议自动判断（HTTP 不带、`X-Forwarded-Proto: https` 时带） |
+
+> 未启用 HTTPS 时浏览器会**直接丢弃**带 `Secure` 的 Cookie，表现为登录接口返回 200 但随后
+> `/api/auth` 仍是 401。若自行以 HTTP 方式暴露服务，需保证 `RELOG_COOKIE_SECURE=false`
+> （或让反向代理传递 `X-Forwarded-Proto`）。生产环境建议配置 HTTPS：否则用户名与密码会以明文传输。
 
 `POST /api/logs` 保持公开，供 fluent-bit 等采集端直接上报。
 
@@ -39,6 +44,7 @@ docker run -d --name relog \
 - 镜像为多阶段构建：前端在 `node` 阶段由 pnpm 构建，产物 `template/dist` 由 Rust 的 `build.rs`
   通过 memory-serve 嵌入二进制，运行镜像只包含二进制与 `data` 目录。
 - 容器以 UID `10001` 的非 root 用户运行，挂载的 `data` 目录需对该用户可写。
+- 反向代理终止 TLS 时，请传递 `X-Forwarded-Proto $scheme`，否则 Cookie 不会带 `Secure`。
 - 推送 `main` 分支或 `v*` 标签时，[Docker-build.yml](.github/workflows/Docker-build.yml)
   会构建并推送 `ghcr.io/<owner>/<repo>` 镜像（PR 仅构建验证，不推送）。
 
