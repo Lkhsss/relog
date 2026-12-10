@@ -12,6 +12,10 @@ cargo run
 - 面板地址：<http://127.0.0.1:8080>（debug 构建监听 `127.0.0.1`，release 构建监听 `0.0.0.0`）
 - 数据库文件：`./data/relog.duckdb`
 
+部署与日志接入（Docker、rsyslog）见 [CONFIGURATION.md](./CONFIGURATION.md)。
+
+部署与日志接入（Docker、rsyslog）见 [CONFIGURATION.md](./CONFIGURATION.md)。
+
 ## 鉴权配置
 
 登录接口为 `POST /api/login`，通过 Cookie 下发 JWT，受保护接口需要携带该 Cookie。
@@ -61,7 +65,7 @@ docker run -d --name relog \
 | `level` | string / number | 否 | `fatal`/`error`/`warn`/`info`/`debug`/`trace` 或 `0~5` |
 | `msg` | string | 是 | 日志信息，不能为空 |
 | `fields` | object | 否 | 原始日志中的结构化键值对 |
-| `time                   ` | string | 否 | 发送端声称的时间 |
+| `time` | string | 否 | 发送端声称的时间 |
 
 服务端落库时会额外写入 `id`、`ingest_time`（入库时间，RFC 3339 格式，如
 `2026-12-07T10:00:00.123Z`）和 `remote_ip`（来源 IP）。
@@ -81,7 +85,7 @@ curl -X POST http://127.0.0.1:8080/api/logs \
     "level": "warn",
     "msg": "request failed",
     "fields": {"path": "/api/x", "status": 500},
-    "timestamp": "2026-12-07T10:00:00Z"
+    "time": "2026-12-07T10:00:00Z"
   }'
 ```
 

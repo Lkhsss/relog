@@ -100,7 +100,7 @@ impl Level {
     /// 按名称解析日志等级，支持常用长名称与缩写。
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name.to_ascii_lowercase().as_str() {
-            "emergency" | "emerg" | "fatal" | "critical" | "crit" => Self::Fatal,
+            "emergency" | "emerg" | "alert" | "fatal" | "critical" | "crit" => Self::Fatal,
             "error" | "err" => Self::Error,
             "warning" | "warn" => Self::Warn,
             "informational" | "info" | "notice" => Self::Info,
@@ -184,6 +184,9 @@ mod tests {
         assert_eq!(Level::parse("2"), Some(Level::Warn));
         assert_eq!(Level::parse("WARN"), Some(Level::Warn));
         assert_eq!(Level::parse("crit"), Some(Level::Fatal));
+        // syslog 的 alert 等级
+        assert_eq!(Level::parse("alert"), Some(Level::Fatal));
+        assert_eq!(Level::parse("notice"), Some(Level::Info));
         assert_eq!(Level::parse("bogus"), None);
         assert_eq!(Level::parse("9"), None);
     }
