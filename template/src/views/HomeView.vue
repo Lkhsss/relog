@@ -243,15 +243,6 @@ const activeBreakdown = computed(() =>
   })).filter((item) => item.count > 0),
 )
 
-const critical = computed(
-  () => (stats.value?.byLevel.fatal ?? 0) + (stats.value?.byLevel.error ?? 0),
-)
-
-const criticalRate = computed(() => {
-  const total = stats.value?.total ?? 0
-  return total === 0 ? 0 : Math.round((critical.value / total) * 100)
-})
-
 const activeDays = computed(() => buckets.value.filter((b) => b.total > 0).length)
 
 const cards = computed(() => [
@@ -268,18 +259,63 @@ const cards = computed(() => [
     tone: 'text-text-hover',
   },
   {
-    label: '需关注',
-    value: critical.value,
-    hint: `Fatal + Error，占 ${criticalRate.value}%`,
-    tone: critical.value > 0 ? 'text-rose-600' : 'text-text-hover',
-  },
-  {
     label: '覆盖应用',
     value: stats.value?.apps ?? 0,
     hint: `${stats.value?.hosts ?? 0} 台主机`,
     tone: 'text-text-hover',
   },
 ])
+
+/* ---------- 等级占比环形图 ---------- */
+
+const DONUT_R = 42
+const DONUT_C = 2 * Math.PI * DONUT_R
+
+/** 按等级汇总当前时间跨度内的占比（只保留非零项，保持严重度顺序） */
+const levelDistribution = computed(() => {
+  const byLevel = stats.value?.byLevel ?? {}
+  const total = stats.value?.total ?? 0
+
+  return LEVEL_ORDER.map((level) => {
+    const count = byLevel[level] ?? 0
+    return { level, count, percent: total === 0 ? 0 : (count / total) * 100 }
+  }).filter((item) => item.count > 0)
+})
+
+const donutSegments = computed(() => {
+  let acc = 0
+  return levelDistribution.value.map((item) => {
+    const len = (item.percent / 100) * DONUT_C
+    const segment = { ...item, dash: `${len} ${DONUT_C - len}`, offset: -acc }
+    acc += len
+    return segment
+  })
+})
+
+const hoveredLevel = ref<LevelName | null>(null)
+
+const donutCenter = computed(() => {
+  const total = stats.value?.total ?? 0
+  const hovered = hoveredLevel.value
+    ? levelDistribution.value.find((item) => item.level === hoveredLevel.value)
+    : undefined
+
+  if (hovered) {
+    return {
+      label: LEVEL_LABEL[hovered.level],
+      value: fmt(hovered.count),
+      sub: `${hovered.percent.toFixed(1)}%`,
+      tone: LEVEL_COLOR[hovered.level].text,
+    }
+  }
+
+  return {
+    label: '区间总计',
+    value: fmt(total),
+    sub: total === 0 ? '无数据' : `${levelDistribution.value.length} 个等级`,
+    tone: 'text-text-hover',
+  }
+})
 
 function barHeight(bucket: Bucket): string {
   return `${(bucket.total / maxBucket.value) * 100}%`
@@ -333,6 +369,19 @@ const activeUnit = computed(() => {
 const fmt = (value: number) => value.toLocaleString('zh-CN')
 </script>
 
+<style scoped>
+/* 环形图描边颜色（SVG stroke 无法直接用 Tailwind 类，这里映射为 CSS 变量） */
+svg {
+  --donut-fatal: oklch(0.505 0.19 17);
+  --donut-error: oklch(0.637 0.208 25);
+  --donut-warn: oklch(0.769 0.153 70);
+  --donut-info: oklch(0.696 0.17 162);
+  --donut-debug: oklch(0.685 0.135 237);
+  --donut-trace: oklch(0.704 0.02 256);
+  --donut-unknown: oklch(0.872 0.01 258);
+}
+</style>
+
 <template>
   <div class="flex h-full min-h-0 flex-col gap-4 overflow-auto">
     <!-- 顶部：标题 + 时间范围 -->
@@ -379,7 +428,7 @@ const fmt = (value: number) => value.toLocaleString('zh-CN')
     </p>
 
     <!-- KPI 卡片 -->
-    <div class="grid grid-cols-2 gap-3 xl:grid-cols-4">
+    <div class="grid grid-cols-2 gap-3 xl:grid-cols-3">
       <div
         v-for="card in cards"
         :key="card.label"
@@ -393,108 +442,195 @@ const fmt = (value: number) => value.toLocaleString('zh-CN')
       </div>
     </div>
 
-    <!-- 图表卡片 -->
-    <div
-      class="flex min-h-0 flex-1 flex-col gap-4 rounded-2xl border border-white/60 bg-white/50 p-4 shadow-sm shadow-black/5 backdrop-blur"
-    >
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <h2 class="text-sm font-medium text-text-hover">{{ BUCKET_LABEL[granularity] }}日志量</h2>
-        <ul class="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <li
-            v-for="level in LEVEL_ORDER"
-            :key="level"
-            class="flex items-center gap-1 text-[11px] text-text-muted"
-          >
-            <span class="size-2 rounded-sm" :class="LEVEL_COLOR[level].dot" />
-            {{ LEVEL_LABEL[level] }}
-          </li>
-        </ul>
-      </div>
-
-      <div class="flex min-h-65 flex-1 flex-col gap-4 lg:flex-row">
-        <!-- 柱状图 -->
-        <div class="flex min-h-50 min-w-0 flex-1 flex-col">
-          <div
-            class="relative flex h-full min-h-45 items-end justify-between gap-1.5 overflow-hidden"
-          >
-            <div
-              v-for="(bucket, index) in buckets"
-              :key="bucket.date"
-              class="group relative flex h-full w-full min-w-0 cursor-default flex-col justify-end"
-              :style="{ maxWidth: barMaxWidth }"
-              @mouseenter="activeIndex = index"
-              @focusin="activeIndex = index"
-              tabindex="0"
-            >
-              <div
-                class="w-full overflow-hidden rounded-md transition-opacity"
-                :class="index === activeIndex ? 'opacity-100' : 'opacity-80'"
-                :style="{ height: barHeight(bucket) }"
-              >
-                <div class="flex h-full w-full flex-col-reverse">
-                  <div
-                    v-for="level in STACK_ORDER"
-                    :key="level"
-                    :class="LEVEL_COLOR[level].bar"
-                    :style="{ height: segmentHeight(bucket, level) }"
-                  />
-                </div>
-              </div>
-              <!-- 空柱占位 -->
-              <div
-                v-if="bucket.total === 0"
-                class="h-0.5 w-full rounded-full bg-black/10"
-                aria-hidden="true"
-              />
-            </div>
-          </div>
-
-          <!-- 横轴 -->
-          <div class="mt-1.5 flex justify-between gap-1.5">
-            <div
-              v-for="(bucket, index) in buckets"
-              :key="bucket.date"
-              class="w-full min-w-0 truncate text-center text-[10px] tabular-nums"
-              :style="{ maxWidth: barMaxWidth }"
-              :class="index === activeIndex ? 'text-text-hover' : 'text-text-muted/70'"
-            >
-              {{ bucketLabel(bucket) }}
-            </div>
-          </div>
-        </div>
-
-        <!-- 选中日明细 -->
-        <div
-          class="flex w-full shrink-0 flex-col gap-2 rounded-xl bg-white/60 p-3 lg:w-52"
-          aria-live="polite"
-        >
-          <p class="text-[11px] text-text-muted">{{ activeDateLabel(activeBucket) }}</p>
-          <p class="text-xl font-semibold tabular-nums text-text-hover">
-            {{ fmt(activeBucket?.total ?? 0) }}
-            <span class="text-xs font-normal text-text-muted">条</span>
-          </p>
-
-          <ul v-if="activeBreakdown.length > 0" class="flex flex-col gap-1">
+    <div class="flex min-h-0 flex-1 flex-col gap-4 xl:flex-row">
+      <!-- 图表卡片 -->
+      <div
+        class="flex min-h-0 min-w-0 flex-1 flex-col gap-4 rounded-2xl border border-white/60 bg-white/50 p-4 shadow-sm shadow-black/5 backdrop-blur"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-sm font-medium text-text-hover">{{ BUCKET_LABEL[granularity] }}日志量</h2>
+          <ul class="flex flex-wrap items-center gap-x-3 gap-y-1">
             <li
-              v-for="item in activeBreakdown"
-              :key="item.level"
-              class="flex items-center justify-between text-[11px]"
+              v-for="level in LEVEL_ORDER"
+              :key="level"
+              class="flex items-center gap-1 text-[11px] text-text-muted"
             >
-              <span class="flex items-center gap-1.5 text-text-muted">
-                <span class="size-2 rounded-sm" :class="LEVEL_COLOR[item.level].dot" />
-                {{ LEVEL_LABEL[item.level] }}
-              </span>
-              <span class="tabular-nums" :class="LEVEL_COLOR[item.level].text">
-                {{ fmt(item.count) }}
-              </span>
+              <span class="size-2 rounded-sm" :class="LEVEL_COLOR[level].dot" />
+              {{ LEVEL_LABEL[level] }}
             </li>
           </ul>
-          <p v-else class="text-[11px] text-text-muted/70">该区间无日志</p>
+        </div>
 
-          <div class="mt-auto border-t border-black/5 pt-2 text-[11px] text-text-muted">
-            {{ activeUnit }}：{{ activeDays }} / {{ buckets.length }}
+        <div class="flex min-h-65 flex-1 flex-col gap-4 lg:flex-row">
+          <!-- 柱状图 -->
+          <div class="flex min-h-50 min-w-0 flex-1 flex-col">
+            <div
+              class="relative flex h-full min-h-45 items-end justify-between gap-1.5 overflow-hidden"
+            >
+              <div
+                v-for="(bucket, index) in buckets"
+                :key="bucket.date"
+                class="group relative flex h-full w-full min-w-0 cursor-default flex-col justify-end"
+                :style="{ maxWidth: barMaxWidth }"
+                @mouseenter="activeIndex = index"
+                @focusin="activeIndex = index"
+                tabindex="0"
+              >
+                <div
+                  class="w-full overflow-hidden rounded-md transition-opacity"
+                  :class="index === activeIndex ? 'opacity-100' : 'opacity-80'"
+                  :style="{ height: barHeight(bucket) }"
+                >
+                  <div class="flex h-full w-full flex-col-reverse">
+                    <div
+                      v-for="level in STACK_ORDER"
+                      :key="level"
+                      :class="LEVEL_COLOR[level].bar"
+                      :style="{ height: segmentHeight(bucket, level) }"
+                    />
+                  </div>
+                </div>
+                <!-- 空柱占位 -->
+                <div
+                  v-if="bucket.total === 0"
+                  class="h-0.5 w-full rounded-full bg-black/10"
+                  aria-hidden="true"
+                />
+              </div>
+            </div>
+
+            <!-- 横轴 -->
+            <div class="mt-1.5 flex justify-between gap-1.5">
+              <div
+                v-for="(bucket, index) in buckets"
+                :key="bucket.date"
+                class="w-full min-w-0 truncate text-center text-[10px] tabular-nums"
+                :style="{ maxWidth: barMaxWidth }"
+                :class="index === activeIndex ? 'text-text-hover' : 'text-text-muted/70'"
+              >
+                {{ bucketLabel(bucket) }}
+              </div>
+            </div>
+          </div>
+
+          <!-- 选中日明细 -->
+          <div
+            class="flex w-full shrink-0 flex-col gap-2 rounded-xl bg-white/60 p-3 lg:w-52"
+            aria-live="polite"
+          >
+            <p class="text-[11px] text-text-muted">{{ activeDateLabel(activeBucket) }}</p>
+            <p class="text-xl font-semibold tabular-nums text-text-hover">
+              {{ fmt(activeBucket?.total ?? 0) }}
+              <span class="text-xs font-normal text-text-muted">条</span>
+            </p>
+
+            <ul v-if="activeBreakdown.length > 0" class="flex flex-col gap-1">
+              <li
+                v-for="item in activeBreakdown"
+                :key="item.level"
+                class="flex items-center justify-between text-[11px]"
+              >
+                <span class="flex items-center gap-1.5 text-text-muted">
+                  <span class="size-2 rounded-sm" :class="LEVEL_COLOR[item.level].dot" />
+                  {{ LEVEL_LABEL[item.level] }}
+                </span>
+                <span class="tabular-nums" :class="LEVEL_COLOR[item.level].text">
+                  {{ fmt(item.count) }}
+                </span>
+              </li>
+            </ul>
+            <p v-else class="text-[11px] text-text-muted/70">该区间无日志</p>
+
+            <div class="mt-auto border-t border-black/5 pt-2 text-[11px] text-text-muted">
+              {{ activeUnit }}：{{ activeDays }} / {{ buckets.length }}
+            </div>
           </div>
         </div>
+      </div>
+
+      <!-- 等级占比环形图 -->
+      <div
+        class="flex w-full shrink-0 flex-col gap-3 rounded-2xl border border-white/60 bg-white/50 p-4 shadow-sm shadow-black/5 backdrop-blur xl:w-72"
+      >
+        <div class="flex items-center justify-between gap-2">
+          <h2 class="text-sm font-medium text-text-hover">等级占比</h2>
+          <span class="text-[11px] text-text-muted">{{ currentRange.label }}</span>
+        </div>
+
+        <div class="flex items-center justify-center">
+          <div class="relative shrink-0">
+            <svg
+              class="size-40 -rotate-90"
+              viewBox="0 0 100 100"
+              role="img"
+              :aria-label="`等级占比，共 ${fmt(stats?.total ?? 0)} 条日志`"
+            >
+              <!-- 背景圆环 -->
+              <circle
+                cx="50"
+                cy="50"
+                :r="DONUT_R"
+                fill="none"
+                stroke="currentColor"
+                class="text-black/5"
+                stroke-width="14"
+              />
+              <!-- 各等级扇段 -->
+              <circle
+                v-for="segment in donutSegments"
+                :key="segment.level"
+                cx="50"
+                cy="50"
+                :r="DONUT_R"
+                fill="none"
+                :stroke="`var(--donut-${segment.level})`"
+                stroke-width="14"
+                :stroke-dasharray="segment.dash"
+                :stroke-dashoffset="segment.offset"
+                class="cursor-pointer transition-opacity"
+                :class="
+                  hoveredLevel && hoveredLevel !== segment.level ? 'opacity-30' : 'opacity-100'
+                "
+                @mouseenter="hoveredLevel = segment.level"
+                @mouseleave="hoveredLevel = null"
+              />
+            </svg>
+
+            <!-- 圆环中心信息 -->
+            <div
+              class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center"
+            >
+              <p class="text-[10px] text-text-muted">{{ donutCenter.label }}</p>
+              <p class="text-lg font-semibold tabular-nums" :class="donutCenter.tone">
+                {{ donutCenter.value }}
+              </p>
+              <p class="text-[10px] text-text-muted/80">{{ donutCenter.sub }}</p>
+            </div>
+          </div>
+        </div>
+
+        <ul class="flex flex-col gap-1">
+          <li
+            v-for="item in levelDistribution"
+            :key="item.level"
+            class="flex cursor-default items-center gap-2 rounded-md px-1.5 py-1 text-xs transition-colors"
+            :class="hoveredLevel === item.level ? 'bg-black/5' : ''"
+            @mouseenter="hoveredLevel = item.level"
+            @mouseleave="hoveredLevel = null"
+          >
+            <span class="size-2 shrink-0 rounded-sm" :class="LEVEL_COLOR[item.level].dot" />
+            <span class="min-w-0 flex-1 truncate text-text-muted">
+              {{ LEVEL_LABEL[item.level] }}
+            </span>
+            <span class="tabular-nums text-text-hover">{{ fmt(item.count) }}</span>
+            <span class="w-10 shrink-0 text-right text-[11px] tabular-nums text-text-muted/80">
+              {{ item.percent.toFixed(1) }}%
+            </span>
+          </li>
+          <li v-if="levelDistribution.length === 0" class="py-2 text-xs text-text-muted/70">
+            该区间无日志
+          </li>
+        </ul>
       </div>
     </div>
   </div>
