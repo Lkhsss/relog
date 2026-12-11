@@ -54,6 +54,7 @@ pub fn api(state: AppState) -> Router {
         .route("/logs", post(ingest_log))
         .route("/login", post(auth::login))
         .route("/logout", post(auth::logout))
+        .route("/health", get(async || StatusCode::OK))
         .merge(protected)
         .fallback(api_not_found)
         .with_state(state)
