@@ -1,18 +1,16 @@
 <script setup lang="ts">
 import axios from 'axios'
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ChevronDownIcon, XMarkIcon } from '@heroicons/vue/20/solid'
 import type { Log, LogResponse, PageResult } from '@/models/log'
-import Pagination from '@/components/Pagination.vue'
 
-const page = ref(1)
 const size = ref(20)
-const result = ref<PageResult<LogResponse> | null>(null)
+const rows = ref<LogResponse[]>([])
 const loading = ref(false)
 const error = ref('')
-
-const rows = computed(() => result.value?.data ?? [])
-const total = computed(() => result.value?.total ?? 0)
+const hasMore = ref(false)
+const nextCursor = ref<string | null>(null)
+const logScroller = ref<HTMLElement | null>(null)
 
 /** 日志等级，数值越小越严重 */
 const LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace'] as const
@@ -60,7 +58,7 @@ function toIso(value: string): string | undefined {
 }
 
 function buildParams() {
-  const params: Record<string, string | number> = { page: page.value, size: size.value }
+  const params: Record<string, string | number> = { size: size.value }
   // 全部等级启用时不传 level，交给后端返回全部
   if (!levelAllEnabled.value && filters.level.length > 0) params.level = filters.level.join(',')
 
@@ -80,17 +78,35 @@ function buildParams() {
 
 let requestId = 0
 
-async function fetchLogs() {
+async function fetchLogs(append = false) {
+  if (loading.value) return
+  if (append && (!hasMore.value || nextCursor.value === null)) return
   const current = ++requestId
+  const cursor = append ? nextCursor.value : null
+  const scroller = logScroller.value
+  const previousHeight = scroller?.scrollHeight ?? 0
+  const previousTop = scroller?.scrollTop ?? 0
   loading.value = true
   error.value = ''
   try {
+    const params = buildParams()
+    params.before_id = cursor ?? '0'
     const { data } = await axios.get<PageResult<LogResponse>>('/api/logs', {
-      params: buildParams(),
+      params,
     })
     // 快速输入时丢弃过期响应
     if (current !== requestId) return
-    result.value = data
+    if (append) {
+      rows.value = [...data.data, ...rows.value]
+      await nextTick()
+      if (scroller) scroller.scrollTop = scroller.scrollHeight - previousHeight + previousTop
+    } else {
+      rows.value = data.data
+      await nextTick()
+      if (scroller) scroller.scrollTop = 0
+    }
+    hasMore.value = data.has_more ?? false
+    nextCursor.value = data.next_cursor ?? null
   } catch (e) {
     if (current !== requestId) return
     error.value = e instanceof Error ? e.message : '加载失败'
@@ -101,11 +117,17 @@ async function fetchLogs() {
 
 /** 筛选条件变化后回到第一页并重新查询 */
 function reload() {
-  if (page.value !== 1) {
-    page.value = 1 // 由 watch(page) 触发请求
-  } else {
-    void fetchLogs()
-  }
+  requestId++
+  loading.value = false
+  rows.value = []
+  hasMore.value = false
+  nextCursor.value = null
+  if (logScroller.value) logScroller.value.scrollTop = 0
+  void fetchLogs()
+}
+
+function onLogScroll() {
+  if (logScroller.value && logScroller.value.scrollTop <= 120) void fetchLogs(true)
 }
 
 let debounceTimer: ReturnType<typeof setTimeout> | undefined
@@ -322,8 +344,6 @@ onBeforeUnmount(() => {
   clearTimeout(debounceTimer)
 })
 
-watch(page, fetchLogs)
-
 /** 时间列固定展示服务端入库时间 */
 function rowTime(row: LogResponse): string | null {
   return row.ingest_time ?? null
@@ -423,10 +443,15 @@ const POP_PRESET =
 
 <template>
   <div class="flex h-full min-h-0 flex-col gap-4">
-    <div class="min-h-0 flex-1 overflow-auto rounded-xl border border-white/50 bg-white/40">
-      <table class="w-full min-w-324 table-fixed border-collapse text-sm">
+    <div
+      ref="logScroller"
+      class="min-h-0 flex-1 overflow-auto rounded-xl border border-white/50 bg-white/40"
+      @scroll.passive="onLogScroll"
+    >
+      <table class="w-full min-w-348 table-fixed border-collapse text-sm">
         <thead class="sticky top-0 z-10 rounded-t-xl bg-white/85 backdrop-blur">
           <tr class="select-none">
+            <th scope="col" :class="[TH, 'w-12']">ID</th>
             <th :class="[TH, 'w-46 whitespace-nowrap']">Time</th>
             <th :class="[TH, 'w-18']">Level</th>
             <th :class="[TH, 'w-28']">Source</th>
@@ -439,6 +464,7 @@ const POP_PRESET =
           </tr>
 
           <tr class="border-t border-black/5">
+            <td></td>
             <!-- Time：点击弹出时间范围面板 -->
             <th :class="[FILTER_CELL, 'w-44']">
               <div ref="timeBox" class="relative">
@@ -657,15 +683,18 @@ const POP_PRESET =
 
         <tbody>
           <tr v-if="error">
-            <td :colspan="9" class="px-3 py-16 text-center text-sm text-rose-600">
-              加载失败：{{ error }}
+            <td colspan="10" class="px-3 py-8 text-center text-sm text-rose-600">
+              加载失败：{{ error }} <button class="underline" @click="fetchLogs(rows.length > 0)">重试</button>
             </td>
           </tr>
           <tr v-else-if="loading && rows.length === 0">
-            <td :colspan="9" class="px-3 py-16 text-center text-sm text-text-muted">加载中…</td>
+            <td colspan="10" class="px-3 py-16 text-center text-sm text-text-muted">加载中…</td>
           </tr>
           <tr v-else-if="rows.length === 0">
-            <td :colspan="9" class="px-3 py-16 text-center text-sm text-text-muted">暂无数据</td>
+            <td colspan="10" class="px-3 py-16 text-center text-sm text-text-muted">暂无数据</td>
+          </tr>
+          <tr v-if="loading && rows.length > 0">
+            <td colspan="10" class="px-3 py-3 text-center text-xs text-text-muted">加载更早日志…</td>
           </tr>
 
           <tr
@@ -673,6 +702,9 @@ const POP_PRESET =
             :key="row.id"
             class="border-t border-black/5 align-top transition-colors hover:bg-black/3"
           >
+            <td :class="[TD, 'truncate font-mono text-xs text-text-muted']" :title="String(row.id)">
+              {{ row.id }}
+            </td>
             <td :class="[TD, 'whitespace-nowrap font-mono text-xs text-text-muted']">
               <span>{{ toLocalISOString(rowTime(row)) }}</span>
             </td>
@@ -718,6 +750,8 @@ const POP_PRESET =
       </table>
     </div>
 
-    <Pagination v-model:page="page" :total="total" :size="size" :disabled="loading" />
+    <div class="shrink-0 text-center text-xs text-text-muted" aria-live="polite">
+      {{ loading ? '正在加载…' : hasMore ? '向上滚动加载更早日志' : rows.length ? '已加载全部日志' : '' }}
+    </div>
   </div>
 </template>

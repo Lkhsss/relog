@@ -9,7 +9,7 @@ use memory_serve::MemoryServe;
 use crate::{
     auth::{self, AuthConfig, require_auth},
     database::LogDatabase,
-    handler::{count, ingest_log, list_logs, stats},
+    handler::{count, ingest_log, list_logs, stats, version},
 };
 
 /// 全局应用状态。
@@ -55,6 +55,7 @@ pub fn api(state: AppState) -> Router {
         .route("/login", post(auth::login))
         .route("/logout", post(auth::logout))
         .route("/health", get(async || StatusCode::OK))
+        .route("/version", get(version))
         .merge(protected)
         .fallback(api_not_found)
         .with_state(state)

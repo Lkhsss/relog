@@ -54,6 +54,9 @@ FROM logs
 /// 日志查询的排序与分页子句。
 pub const SELECT_LOGS_ORDER_SQL: &str = "ORDER BY id DESC LIMIT ? OFFSET ?";
 
+/// 游标查询：返回指定 ID 之前（更旧）的日志。
+pub const SELECT_LOGS_CURSOR_ORDER_SQL: &str = "ORDER BY id DESC LIMIT ?";
+
 /// 统计日志数量的基础语句。
 pub const COUNT_LOGS_BASE_SQL: &str = "SELECT COUNT(*) FROM logs";
 

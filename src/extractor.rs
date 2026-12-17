@@ -34,6 +34,7 @@ const MAX_OFFSET_MINUTES: i32 = 720;
 pub struct LogsQuery {
     page: u32,
     size: u32,
+    before_id: Option<i64>,
     level: Vec<u8>,
     source: Vec<String>,
     host: Vec<String>,
@@ -54,6 +55,7 @@ impl LogsQuery {
         let mut query = Self {
             page: DEFAULT_PAGE,
             size: DEFAULT_PAGE_SIZE,
+            before_id: None,
             level: Vec::new(),
             source: Vec::new(),
             host: Vec::new(),
@@ -88,6 +90,16 @@ impl LogsQuery {
                     }
                     query.size = size;
                 }
+                "before_id" => {
+                    let id = value
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|id| *id >= 0)
+                        .ok_or_else(|| {
+                            QueryError::Invalid(format!("before_id 必须是非负整数: {value}"))
+                        })?;
+                    query.before_id = Some(id);
+                }
                 "level" => {
                     for part in split_values(&value) {
                         query.level.push(parse_level(part)?);
@@ -117,6 +129,11 @@ impl LogsQuery {
     /// 返回每页条数。
     pub const fn size(&self) -> u32 {
         self.size
+    }
+
+    /// 返回游标查询边界（更旧记录的排他 ID）。
+    pub const fn before_id(&self) -> Option<i64> {
+        self.before_id
     }
 
     /// 返回当前页对应的偏移量。

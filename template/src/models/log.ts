@@ -29,4 +29,6 @@ export interface PageResult<T> {
   size: number;
   total: number;
   data: T[];
+  has_more?: boolean;
+  next_cursor?: string | null;
 }

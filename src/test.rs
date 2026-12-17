@@ -383,6 +383,40 @@ mod database {
     }
 
     #[test]
+    fn test_cursor_query_returns_older_rows_and_respects_filter() {
+        let path = temp_database_path("relog-cursor-test");
+        let database = LogDatabase::open(&path).expect("应能打开测试数据库");
+        let time = utc_datetime(2026, Month::December, 7, 10, 0, 0);
+        let ids: Vec<_> = (0..4)
+            .map(|i| {
+                insert_log(
+                    &database,
+                    sample_log(if i % 2 == 0 { "keep" } else { "skip" }),
+                    "127.0.0.1",
+                    time,
+                )
+            })
+            .collect();
+
+        let filter = RecordFilter {
+            app: vec!["keep".to_owned()],
+            ..RecordFilter::default()
+        };
+        let first = database
+            .query_records_before_filtered(&filter, None, 1)
+            .expect("首批查询应成功");
+        assert_eq!(first.len(), 2, "多取一条用于判断后续是否有数据");
+        assert_eq!(first[0].id, ids[2]);
+        let older = database
+            .query_records_before_filtered(&filter, Some(first[0].id), 1)
+            .expect("游标查询应成功");
+        assert_eq!(older[0].id, ids[0]);
+
+        drop(database);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn test_stats_records_filtered() {
         let path = temp_database_path("relog-stats-test");
         let database = LogDatabase::open(&path).expect("应能打开测试数据库");
@@ -664,6 +698,14 @@ mod pagination {
         assert_eq!(value["size"].as_u64(), Some(10));
         assert_eq!(value["total"].as_u64(), Some(25));
         assert!(value["data"].as_array().is_some_and(|data| data.is_empty()));
+        assert!(value.get("has_more").is_none());
+    }
+
+    #[test]
+    fn test_before_id_cursor_is_parsed() {
+        let query = LogsQuery::from_pairs(vec![("before_id".to_owned(), "42".to_owned())])
+            .expect("游标应能解析");
+        assert_eq!(query.before_id(), Some(42));
     }
 }
 

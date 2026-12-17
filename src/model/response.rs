@@ -15,6 +15,17 @@ pub struct PageResponse {
     pub data: Vec<StoredRecord>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum LogsResponse {
+    Page(PageResponse),
+    Cursor {
+        data: Vec<StoredRecord>,
+        has_more: bool,
+        next_cursor: Option<String>,
+    },
+}
+
 /// 日志上报成功的响应。
 #[derive(Debug, Clone, Serialize)]
 pub struct IngestResponse {

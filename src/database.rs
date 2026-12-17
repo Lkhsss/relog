@@ -245,12 +245,44 @@ impl LogDatabase {
         limit: u32,
         offset: u32,
     ) -> DbResult<Vec<StoredRecord>> {
-        let limit = normalize_limit(limit);
-        let (where_clause, mut query_params) = build_filter_clause(filter);
-        query_params.push(Box::new(i64::from(limit)));
-        query_params.push(Box::new(i64::from(offset)));
+        self.select_records(filter, normalize_limit(limit), Some(offset), None)
+    }
 
-        let sql = format!("{SELECT_LOGS_BASE_SQL}\n{where_clause}\n{SELECT_LOGS_ORDER_SQL}");
+    /// 查询一批日志，多取一条以判断是否还有更旧的匹配记录。
+    pub fn query_records_before_filtered(
+        &self,
+        filter: &RecordFilter,
+        before_id: Option<i64>,
+        size: u32,
+    ) -> DbResult<Vec<StoredRecord>> {
+        self.select_records(filter, normalize_limit(size) + 1, None, before_id)
+    }
+
+    fn select_records(
+        &self,
+        filter: &RecordFilter,
+        limit: u32,
+        offset: Option<u32>,
+        before_id: Option<i64>,
+    ) -> DbResult<Vec<StoredRecord>> {
+        let (mut where_clause, mut query_params) = build_filter_clause(filter);
+        if let Some(before_id) = before_id {
+            where_clause.push_str(if where_clause.is_empty() {
+                "WHERE id < ?"
+            } else {
+                " AND id < ?"
+            });
+            query_params.push(Box::new(before_id));
+        }
+        query_params.push(Box::new(i64::from(limit)));
+        let order = if let Some(offset) = offset {
+            query_params.push(Box::new(i64::from(offset)));
+            SELECT_LOGS_ORDER_SQL
+        } else {
+            SELECT_LOGS_CURSOR_ORDER_SQL
+        };
+
+        let sql = format!("{SELECT_LOGS_BASE_SQL}\n{where_clause}\n{order}");
         let connection = self.connection()?;
         let mut statement = connection
             .prepare(&sql)

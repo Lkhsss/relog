@@ -12,8 +12,8 @@ use crate::{
     error::{DatabaseError, Error},
     extractor::{LogsQuery, StatsQuery},
     model::{
-        log::{Log, Record, StoredRecord},
-        response::{IngestResponse, PageResponse},
+        log::{Log, Record},
+        response::{IngestResponse, LogsResponse, PageResponse},
         stats::StatsResponse,
     },
     router::AppState,
@@ -23,26 +23,47 @@ use crate::{
 pub async fn list_logs(
     State(state): State<AppState>,
     query: LogsQuery,
-) -> Result<Json<PageResponse>, Error> {
+) -> Result<Json<LogsResponse>, Error> {
     let page = query.page();
     let size = query.size();
+    let before_id = query.before_id();
     let offset = query.offset();
     let filter = RecordFilter::from(query);
 
     let database = state.db.clone();
-    let (total, data) = tokio::task::spawn_blocking(move || {
-        let total = database.count_records_filtered(&filter)?;
-        let data: Vec<StoredRecord> = database.query_records_filtered(&filter, size, offset)?;
-        Ok::<_, DatabaseError>((total, data))
+    let response = tokio::task::spawn_blocking(move || {
+        if let Some(before_id) = before_id {
+            let mut data = database.query_records_before_filtered(
+                &filter,
+                (before_id != 0).then_some(before_id),
+                size,
+            )?;
+            let has_more = data.len() > size as usize;
+            data.truncate(size as usize);
+            let next_cursor = if has_more {
+                data.last().map(|row| row.id.to_string())
+            } else {
+                None
+            };
+            Ok::<_, DatabaseError>(LogsResponse::Cursor {
+                data,
+                has_more,
+                next_cursor,
+            })
+        } else {
+            let total = database.count_records_filtered(&filter)?;
+            let data = database.query_records_filtered(&filter, size, offset)?;
+            Ok(LogsResponse::Page(PageResponse {
+                page,
+                size,
+                total,
+                data,
+            }))
+        }
     })
     .await??;
 
-    Ok(Json(PageResponse {
-        page,
-        size,
-        total,
-        data,
-    }))
+    Ok(Json(response))
 }
 
 /// 按筛选条件统计日志数量。
@@ -90,4 +111,8 @@ pub async fn ingest_log(
     let id = tokio::task::spawn_blocking(move || database.insert_record(&record)).await??;
 
     Ok((StatusCode::CREATED, Json(IngestResponse { id })))
+}
+
+pub async fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
 }
