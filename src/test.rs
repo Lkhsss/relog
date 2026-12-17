@@ -412,6 +412,12 @@ mod database {
             .expect("游标查询应成功");
         assert_eq!(older[0].id, ids[0]);
 
+        let newer = database
+            .query_records_after_filtered(&filter, ids[0], 1)
+            .expect("新日志游标查询应成功");
+        assert_eq!(newer.len(), 1);
+        assert_eq!(newer[0].id, ids[2]);
+
         drop(database);
         let _ = std::fs::remove_file(&path);
     }

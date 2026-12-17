@@ -20,6 +20,7 @@ pub struct PageResponse {
 pub enum LogsResponse {
     Page(PageResponse),
     Cursor {
+        total: u64,
         data: Vec<StoredRecord>,
         has_more: bool,
         next_cursor: Option<String>,

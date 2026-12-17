@@ -97,7 +97,7 @@ curl -X POST http://127.0.0.1:8080/api/logs \
 
 ### 查询日志
 
-- `GET /api/logs`：默认按 `page/size` 分页，响应为 `{ page, size, total, data }`。日志预览使用游标模式：传 `before_id=0` 获取最新一批，后续传响应的 `next_cursor` 获取更旧日志；响应为 `{ data, has_more, next_cursor }`。
+- `GET /api/logs`：默认按 `page/size` 分页，响应为 `{ page, size, total, data }`。游标模式响应为 `{ total, data, has_more, next_cursor }`，忽略 `page`。日志预览按视口高度自动填充首批，向下滚动时继续加载更早日志。
 - `GET /api/count`：按相同筛选条件统计日志数量，响应为数字。
 
 查询参数（多值可用 `,` 分隔或重复传递）：
@@ -105,7 +105,8 @@ curl -X POST http://127.0.0.1:8080/api/logs \
 | 参数 | 说明 |
 | --- | --- |
 | `page` / `size` | 页码（默认 1）与每页条数（默认 100，最大 500） |
-| `before_id` | 启用游标加载；`0` 表示从最新日志开始，后续传上一响应的 `next_cursor`。此模式忽略 `page`，每次最多返回 `size` 条（默认 100、最大 500） |
+| `before_id` | 倒序查询更旧日志；`0` 表示获取最新一批，后续传上一响应的 `next_cursor` |
+| `after_id` | 正序查询更新日志；`latest` 表示获取最新一批，后续传上一响应的 `next_cursor`。即使 `has_more=false`，也可用该游标检查随后入库的日志 |
 | `level` | 日志等级，`0~5` 或名称/缩写（如 `warn`、`error`） |
 | `source` / `host` / `app` / `pid` / `msg` / `remote_ip` | 文本包含匹配 |
 | `keyword` | 全文关键字（搜索来源、主机名、应用、进程号、日志信息、结构化字段、发送端时间与来源 IP） |

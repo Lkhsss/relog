@@ -3,14 +3,316 @@ import axios from 'axios'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ChevronDownIcon, XMarkIcon } from '@heroicons/vue/20/solid'
 import type { Log, LogResponse, PageResult } from '@/models/log'
+import LogSkeletonRow from '@/components/LogSkeletonRow.vue'
 
-const size = ref(20)
+const MIN_PAGE_SIZE = 20
+const MAX_PAGE_SIZE = 500
+const ESTIMATED_ROW_HEIGHT = 36
+const PAGE_OVERSCAN = 10
+const NEAR_BOTTOM_THRESHOLD = 160
+const MAX_AUTO_FILL_ROUNDS = 30
+const APPEND_SKELETON_ROWS = 5
+const SCROLL_LOAD_DEBOUNCE = 180
+
+const size = ref(MIN_PAGE_SIZE)
 const rows = ref<LogResponse[]>([])
 const loading = ref(false)
 const error = ref('')
 const hasMore = ref(false)
 const nextCursor = ref<string | null>(null)
+const total = ref(0)
+const globalScrollBase = ref(0)
+const skeletonPending = ref(false)
+const jumpSkeleton = ref(false)
 const logScroller = ref<HTMLElement | null>(null)
+const horizontalScroller = ref<HTMLElement | null>(null)
+const logTable = ref<HTMLElement | null>(null)
+const scrollbarTrack = ref<HTMLElement | null>(null)
+const scrollbarThumb = ref<HTMLElement | null>(null)
+
+const SCROLLBAR_INSET = 4
+const MIN_THUMB_HEIGHT = 24
+
+const scrollbarVisible = ref(false)
+const scrollbarHovered = ref(false)
+const scrollbarActive = ref(false)
+const scrollbarDragging = ref(false)
+const jumpDragging = ref(false)
+let jumpTargetProgress = 0
+const thumbHeight = ref(0)
+const thumbTop = ref(0)
+const scrollbarTop = ref(SCROLLBAR_INSET)
+const horizontalScrollbarHeight = ref(0)
+
+const scrollbarTrackStyle = computed(() => ({
+  top: `${scrollbarTop.value}px`,
+  right: `${SCROLLBAR_INSET}px`,
+  bottom: `${horizontalScrollbarHeight.value + SCROLLBAR_INSET}px`,
+}))
+
+const scrollbarThumbStyle = computed(() => ({
+  height: `${thumbHeight.value}px`,
+  transform: `translateY(${thumbTop.value}px)`,
+}))
+
+const jumpSkeletonRows = computed(() =>
+  Math.min(
+    30,
+    Math.max(8, Math.ceil((logScroller.value?.clientHeight ?? 600) / ESTIMATED_ROW_HEIGHT)),
+  ),
+)
+
+/** 按视口高度估算首批条数，确保初始列表能覆盖可视区域 */
+function computePageSize(): number {
+  const height = logScroller.value?.clientHeight ?? window.innerHeight
+  const estimated = Math.ceil(height / ESTIMATED_ROW_HEIGHT) + PAGE_OVERSCAN
+  return Math.min(MAX_PAGE_SIZE, Math.max(MIN_PAGE_SIZE, estimated))
+}
+
+function isNearBottom(element: HTMLElement): boolean {
+  const skeletonHeight = skeletonPending.value
+    ? APPEND_SKELETON_ROWS * ESTIMATED_ROW_HEIGHT
+    : 0
+  return element.scrollHeight - skeletonHeight - element.scrollTop - element.clientHeight <= NEAR_BOTTOM_THRESHOLD
+}
+
+let scrollbarHideTimer: ReturnType<typeof setTimeout> | undefined
+let scrollbarDragY = 0
+let jumpDragOriginProgress = 0
+let jumpDragMaxThumbTop = 1
+let measuredRowHeight = ESTIMATED_ROW_HEIGHT
+const JUMP_LOAD_DEBOUNCE = 120
+let jumpLoadTimer: ReturnType<typeof setTimeout> | undefined
+let jumpLoadController: AbortController | null = null
+
+function updateHorizontalScrollbarHeight() {
+  const element = horizontalScroller.value
+  horizontalScrollbarHeight.value = element
+    ? Math.max(0, element.offsetHeight - element.clientHeight)
+    : 0
+}
+
+function getScrollbarMetrics(element: HTMLElement) {
+  const totalCount = Math.max(total.value, rows.value.length)
+  if (totalCount <= 0) return null
+
+  const header = logTable.value?.querySelector('thead')
+  const headerHeight = header?.getBoundingClientRect().height ?? 0
+  const topOffset = headerHeight + SCROLLBAR_INSET * 2
+  scrollbarTop.value = topOffset
+
+  const viewportHeight = horizontalScroller.value?.clientHeight ?? element.clientHeight
+  const trackHeight = Math.max(0, viewportHeight - topOffset - SCROLLBAR_INSET)
+  if (trackHeight <= 0) return null
+
+  const bodyHeight = Math.max(0, element.scrollHeight - headerHeight)
+  const rowHeight =
+    rows.value.length > 0 && bodyHeight > 0
+      ? bodyHeight / rows.value.length
+      : measuredRowHeight
+  if (
+    rows.value.length > 0 &&
+    bodyHeight > 0 &&
+    !jumpSkeleton.value &&
+    !skeletonPending.value
+  ) {
+    measuredRowHeight = Math.min(120, Math.max(20, rowHeight))
+  }
+  const totalContentHeight = Math.max(element.scrollHeight, headerHeight + rowHeight * totalCount)
+  const height = Math.min(
+    trackHeight,
+    Math.max(MIN_THUMB_HEIGHT, Math.round((trackHeight * element.clientHeight) / totalContentHeight)),
+  )
+  const maxThumbTop = Math.max(0, trackHeight - height)
+  const totalScrollable = Math.max(0, totalContentHeight - element.clientHeight)
+
+  return { trackHeight, height, maxThumbTop, totalScrollable }
+}
+
+function updateCustomScrollbar() {
+  const element = logScroller.value
+  if (!element) {
+    scrollbarVisible.value = false
+    return
+  }
+
+  const metrics = getScrollbarMetrics(element)
+  if (!metrics || metrics.totalScrollable <= 1) {
+    scrollbarVisible.value = false
+    thumbHeight.value = 0
+    thumbTop.value = 0
+    return
+  }
+
+  const progress =
+    jumpDragging.value || jumpSkeleton.value
+      ? jumpTargetProgress
+      : Math.min(
+          1,
+          Math.max(0, (globalScrollBase.value + element.scrollTop) / metrics.totalScrollable),
+        )
+  thumbHeight.value = metrics.height
+  thumbTop.value = Math.round(progress * metrics.maxThumbTop)
+  scrollbarVisible.value = true
+}
+
+function flashScrollbar() {
+  scrollbarActive.value = true
+  clearTimeout(scrollbarHideTimer)
+  scrollbarHideTimer = setTimeout(() => {
+    scrollbarActive.value = false
+  }, 900)
+}
+
+function cancelJumpLoad() {
+  clearTimeout(jumpLoadTimer)
+  jumpLoadTimer = undefined
+  if (jumpLoadController) {
+    jumpLoadController.abort()
+    jumpLoadController = null
+  }
+  jumpDragging.value = false
+  jumpSkeleton.value = false
+}
+
+function scheduleJumpLoad(immediate = false) {
+  clearTimeout(jumpLoadTimer)
+  if (immediate) {
+    jumpLoadTimer = undefined
+    void loadPageAtProgress()
+    return
+  }
+  jumpLoadTimer = setTimeout(() => {
+    jumpLoadTimer = undefined
+    void loadPageAtProgress()
+  }, JUMP_LOAD_DEBOUNCE)
+}
+
+function setJumpProgress(progress: number, maxThumbTop?: number) {
+  jumpTargetProgress = Math.min(1, Math.max(0, progress))
+  cancelPendingScrollLoad()
+  if (jumpLoadController) {
+    jumpLoadController.abort()
+    jumpLoadController = null
+  }
+  if (!jumpSkeleton.value) {
+    jumpSkeleton.value = true
+    rows.value = []
+    globalScrollBase.value = 0
+    if (logScroller.value) logScroller.value.scrollTop = 0
+  }
+  if (maxThumbTop !== undefined) {
+    thumbTop.value = Math.round(jumpTargetProgress * Math.max(0, maxThumbTop))
+    scrollbarVisible.value = true
+  } else {
+    void nextTick(updateCustomScrollbar)
+  }
+  scheduleJumpLoad()
+  flashScrollbar()
+}
+
+async function loadPageAtProgress() {
+  const element = logScroller.value
+  const metrics = element ? getScrollbarMetrics(element) : null
+  const totalCount = Math.max(total.value, rows.value.length)
+  if (!element || !metrics || totalCount <= 0) {
+    jumpSkeleton.value = false
+    return
+  }
+
+  clearTimeout(jumpLoadTimer)
+  jumpLoadTimer = undefined
+  if (jumpLoadController) jumpLoadController.abort()
+  const controller = new AbortController()
+  jumpLoadController = controller
+  const current = ++requestId
+  const progress = Math.min(1, Math.max(0, jumpTargetProgress))
+  const targetScroll = progress * metrics.totalScrollable
+  const rowHeight = measuredRowHeight
+  const pageSize = Math.max(MIN_PAGE_SIZE, Math.min(size.value, MAX_PAGE_SIZE))
+  const maxOffset = Math.max(0, totalCount - pageSize)
+  const offset = Math.min(Math.max(0, Math.floor(targetScroll / rowHeight)), maxOffset)
+  const page = Math.floor(offset / pageSize) + 1
+  const pageStartOffset = (page - 1) * pageSize
+  const localOffset = Math.max(0, targetScroll - pageStartOffset * rowHeight)
+  const params = buildParams()
+  params.size = pageSize
+  params.page = page
+  error.value = ''
+
+  try {
+    const { data } = await axios.get<PageResult<LogResponse>>('/api/logs', {
+      params,
+      signal: controller.signal,
+    })
+    if (current !== requestId || controller.signal.aborted) return
+    if (jumpLoadController === controller) jumpLoadController = null
+    rows.value = data.data
+    total.value = data.total ?? totalCount
+    globalScrollBase.value = pageStartOffset * rowHeight
+    hasMore.value = pageStartOffset + data.data.length < total.value
+    const lastRow = data.data[data.data.length - 1]
+    nextCursor.value = lastRow ? String(lastRow.id) : null
+    jumpSkeleton.value = false
+    await nextTick()
+    element.scrollTop = localOffset
+    updateHorizontalScrollbarHeight()
+    await nextTick()
+    updateCustomScrollbar()
+  } catch (e) {
+    if (jumpLoadController === controller) jumpLoadController = null
+    if (current !== requestId) return
+    if (axios.isCancel(e) || (e as { code?: string })?.code === 'ERR_CANCELED') return
+    jumpSkeleton.value = false
+    error.value = e instanceof Error ? e.message : '加载失败'
+  } finally {
+    if (jumpLoadController === controller) jumpLoadController = null
+  }
+}
+
+function onThumbPointerDown(event: PointerEvent) {
+  if (!scrollbarThumb.value) return
+  const element = logScroller.value
+  const metrics = element ? getScrollbarMetrics(element) : null
+  if (!metrics) return
+  scrollbarDragging.value = true
+  jumpDragging.value = true
+  scrollbarDragY = event.clientY
+  jumpDragMaxThumbTop = Math.max(1, metrics.maxThumbTop)
+  jumpDragOriginProgress =
+    metrics.maxThumbTop > 0 ? thumbTop.value / metrics.maxThumbTop : jumpTargetProgress
+  scrollbarThumb.value.setPointerCapture(event.pointerId)
+  setJumpProgress(jumpDragOriginProgress, jumpDragMaxThumbTop)
+}
+
+function onThumbPointerMove(event: PointerEvent) {
+  if (!scrollbarDragging.value) return
+  const delta = event.clientY - scrollbarDragY
+  setJumpProgress(
+    jumpDragOriginProgress + delta / jumpDragMaxThumbTop,
+    jumpDragMaxThumbTop,
+  )
+}
+
+function onThumbPointerUp(event: PointerEvent) {
+  scrollbarDragging.value = false
+  jumpDragging.value = false
+  if (scrollbarThumb.value?.hasPointerCapture(event.pointerId)) {
+    scrollbarThumb.value.releasePointerCapture(event.pointerId)
+  }
+  if (jumpSkeleton.value && jumpLoadTimer !== undefined) scheduleJumpLoad(true)
+  updateCustomScrollbar()
+  flashScrollbar()
+}
+
+function onTrackClick(event: MouseEvent) {
+  const track = scrollbarTrack.value
+  if (!track) return
+  const rect = track.getBoundingClientRect()
+  const maxThumbTop = Math.max(1, rect.height - thumbHeight.value)
+  const targetTop = event.clientY - rect.top - thumbHeight.value / 2
+  setJumpProgress(targetTop / maxThumbTop)
+}
 
 /** 日志等级，数值越小越严重 */
 const LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace'] as const
@@ -77,57 +379,196 @@ function buildParams() {
 }
 
 let requestId = 0
+let loadGeneration = 0
+let pendingViewportFill = false
+let scrollLoadTimer: ReturnType<typeof setTimeout> | undefined
+let appendController: AbortController | null = null
 
-async function fetchLogs(append = false) {
-  if (loading.value) return
-  if (append && (!hasMore.value || nextCursor.value === null)) return
+function cancelPendingScrollLoad(abortInFlight = true) {
+  clearTimeout(scrollLoadTimer)
+  scrollLoadTimer = undefined
+  skeletonPending.value = false
+  if (abortInFlight && appendController) {
+    appendController.abort()
+    appendController = null
+  }
+}
+
+async function fetchLogs(append = false): Promise<number> {
+  if (loading.value) return 0
+  if (append && (!hasMore.value || nextCursor.value === null)) return 0
   const current = ++requestId
   const cursor = append ? nextCursor.value : null
   const scroller = logScroller.value
-  const previousHeight = scroller?.scrollHeight ?? 0
   const previousTop = scroller?.scrollTop ?? 0
+  const controller = append ? new AbortController() : null
+  if (controller) appendController = controller
   loading.value = true
   error.value = ''
   try {
     const params = buildParams()
+    const filterParams = { ...params }
+    delete filterParams.size
     params.before_id = cursor ?? '0'
-    const { data } = await axios.get<PageResult<LogResponse>>('/api/logs', {
-      params,
-    })
+    const [logsResponse, countResponse] = await Promise.all([
+      axios.get<PageResult<LogResponse>>('/api/logs', {
+        params,
+        signal: controller?.signal,
+      }),
+      append ? Promise.resolve(null) : axios.get<number>('/api/count', { params: filterParams }),
+    ])
+    const { data } = logsResponse
+    if (append && appendController === controller) appendController = null
     // 快速输入时丢弃过期响应
-    if (current !== requestId) return
+    if (current !== requestId) return 0
     if (append) {
-      rows.value = [...data.data, ...rows.value]
+      rows.value = [...rows.value, ...data.data]
       await nextTick()
-      if (scroller) scroller.scrollTop = scroller.scrollHeight - previousHeight + previousTop
+      if (scroller) scroller.scrollTop = previousTop
     } else {
       rows.value = data.data
+      globalScrollBase.value = 0
       await nextTick()
       if (scroller) scroller.scrollTop = 0
     }
+    updateHorizontalScrollbarHeight()
+    total.value = countResponse?.data ?? data.total ?? rows.value.length
+    await nextTick()
+    updateCustomScrollbar()
     hasMore.value = data.has_more ?? false
     nextCursor.value = data.next_cursor ?? null
+    return data.data.length
   } catch (e) {
-    if (current !== requestId) return
+    if (append && appendController === controller) appendController = null
+    if (current !== requestId) return 0
+    if (axios.isCancel(e) || (e as { code?: string })?.code === 'ERR_CANCELED') return 0
     error.value = e instanceof Error ? e.message : '加载失败'
+    return 0
   } finally {
-    if (current === requestId) loading.value = false
+    if (append && appendController === controller) appendController = null
+    if (current === requestId) {
+      loading.value = false
+      if (pendingViewportFill) {
+        pendingViewportFill = false
+        if (!skeletonPending.value) void fillViewport(loadGeneration)
+      }
+    }
   }
 }
 
-/** 筛选条件变化后回到第一页并重新查询 */
-function reload() {
+/** 内容不足或处于底部时自动继续加载，避免大屏初始列表无法触发滚动 */
+async function fillViewport(generation: number, forScroll = false) {
+  for (let round = 0; round < MAX_AUTO_FILL_ROUNDS; round++) {
+    if (generation !== loadGeneration) return
+    if (loading.value || error.value || !hasMore.value || nextCursor.value === null) return
+    const element = logScroller.value
+    if (!element) return
+
+    const skeletonHeight = skeletonPending.value
+      ? APPEND_SKELETON_ROWS * ESTIMATED_ROW_HEIGHT
+      : 0
+    const underfilled =
+      element.scrollHeight - skeletonHeight <= element.clientHeight + NEAR_BOTTOM_THRESHOLD
+    if (!underfilled && !isNearBottom(element)) return
+    if (!forScroll && skeletonPending.value) return
+
+    const beforeCount = rows.value.length
+    const loaded = await fetchLogs(true)
+    if (generation !== loadGeneration || loaded === 0 || rows.value.length === beforeCount) return
+  }
+}
+
+async function runScrollLoad() {
+  const generation = loadGeneration
+  const element = logScroller.value
+  if (!element || generation !== loadGeneration) {
+    skeletonPending.value = false
+    return
+  }
+  if (!hasMore.value || nextCursor.value === null || !isNearBottom(element)) {
+    cancelPendingScrollLoad()
+    return
+  }
+  if (loading.value) {
+    scrollLoadTimer = setTimeout(() => {
+      scrollLoadTimer = undefined
+      void runScrollLoad()
+    }, 50)
+    return
+  }
+
+  skeletonPending.value = true
+  try {
+    await fillViewport(generation, true)
+  } finally {
+    if (generation === loadGeneration) skeletonPending.value = false
+  }
+}
+
+function scheduleScrollLoad() {
+  const element = logScroller.value
+  if (!element) return
+  if (jumpSkeleton.value) return
+  if (!isNearBottom(element)) {
+    cancelPendingScrollLoad()
+    return
+  }
+  if (!hasMore.value || nextCursor.value === null) {
+    skeletonPending.value = false
+    return
+  }
+
+  skeletonPending.value = true
+  clearTimeout(scrollLoadTimer)
+  scrollLoadTimer = setTimeout(() => {
+    scrollLoadTimer = undefined
+    void runScrollLoad()
+  }, SCROLL_LOAD_DEBOUNCE)
+}
+
+async function loadFirstPage() {
+  cancelPendingScrollLoad()
+  cancelJumpLoad()
+  const generation = ++loadGeneration
   requestId++
   loading.value = false
   rows.value = []
   hasMore.value = false
   nextCursor.value = null
+  total.value = 0
+  globalScrollBase.value = 0
+  error.value = ''
+  skeletonPending.value = false
+  scrollbarVisible.value = false
+  size.value = computePageSize()
   if (logScroller.value) logScroller.value.scrollTop = 0
-  void fetchLogs()
+  await fetchLogs(false)
+  if (generation !== loadGeneration) return
+  await fillViewport(generation)
+}
+
+/** 筛选条件变化后回到第一页并重新查询 */
+function reload() {
+  void loadFirstPage()
 }
 
 function onLogScroll() {
-  if (logScroller.value && logScroller.value.scrollTop <= 120) void fetchLogs(true)
+  const element = logScroller.value
+  if (!element) return
+  updateCustomScrollbar()
+  flashScrollbar()
+  if (!jumpSkeleton.value) scheduleScrollLoad()
+}
+
+function retryLoad() {
+  if (rows.value.length > 0) {
+    skeletonPending.value = true
+    void fetchLogs(true).finally(() => {
+      skeletonPending.value = false
+    })
+  } else {
+    void loadFirstPage()
+  }
 }
 
 let debounceTimer: ReturnType<typeof setTimeout> | undefined
@@ -330,14 +771,34 @@ function onViewportChange(event: Event) {
   timeOpen.value = false
 }
 
+let logResizeObserver: ResizeObserver | undefined
+
 onMounted(() => {
   document.addEventListener('click', onDocumentClick)
   window.addEventListener('scroll', onViewportChange, true)
   window.addEventListener('resize', onViewportChange)
-  void fetchLogs()
+  logResizeObserver = new ResizeObserver(() => {
+    updateHorizontalScrollbarHeight()
+    updateCustomScrollbar()
+    if (loading.value) {
+      if (rows.value.length > 0) pendingViewportFill = true
+      return
+    }
+    if (jumpSkeleton.value || skeletonPending.value || scrollLoadTimer !== undefined) return
+    void fillViewport(loadGeneration)
+  })
+  if (logScroller.value) logResizeObserver.observe(logScroller.value)
+  if (horizontalScroller.value) logResizeObserver.observe(horizontalScroller.value)
+  if (logTable.value) logResizeObserver.observe(logTable.value)
+  void loadFirstPage()
+  void nextTick(updateCustomScrollbar)
 })
 
 onBeforeUnmount(() => {
+  cancelPendingScrollLoad()
+  cancelJumpLoad()
+  logResizeObserver?.disconnect()
+  clearTimeout(scrollbarHideTimer)
   document.removeEventListener('click', onDocumentClick)
   window.removeEventListener('scroll', onViewportChange, true)
   window.removeEventListener('resize', onViewportChange)
@@ -441,14 +902,31 @@ const POP_PRESET =
   'rounded-md bg-black/5 px-1.5 py-1 text-[11px] text-text-muted transition-colors hover:bg-primary-100/20 hover:text-text-hover'
 </script>
 
+<style scoped>
+.log-scroller {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.log-scroller::-webkit-scrollbar {
+  display: none;
+}
+</style>
+
 <template>
   <div class="flex h-full min-h-0 flex-col gap-4">
     <div
-      ref="logScroller"
-      class="min-h-0 flex-1 overflow-auto rounded-xl border border-white/50 bg-white/40"
-      @scroll.passive="onLogScroll"
+      class="relative min-h-0 flex-1 overflow-hidden rounded-xl border border-white/50 bg-white/40"
+      @pointerenter="scrollbarHovered = true"
+      @pointerleave="scrollbarHovered = false"
     >
-      <table class="w-full min-w-348 table-fixed border-collapse text-sm">
+      <div ref="horizontalScroller" class="h-full overflow-x-auto overflow-y-hidden">
+        <div
+          ref="logScroller"
+          class="log-scroller h-full w-full min-w-348 overflow-x-hidden overflow-y-auto"
+          @scroll.passive="onLogScroll"
+        >
+      <table ref="logTable" class="w-full min-w-348 table-fixed border-collapse text-sm">
         <thead class="sticky top-0 z-10 rounded-t-xl bg-white/85 backdrop-blur">
           <tr class="select-none">
             <th scope="col" :class="[TH, 'w-12']">ID</th>
@@ -684,18 +1162,21 @@ const POP_PRESET =
         <tbody>
           <tr v-if="error">
             <td colspan="10" class="px-3 py-8 text-center text-sm text-rose-600">
-              加载失败：{{ error }} <button class="underline" @click="fetchLogs(rows.length > 0)">重试</button>
+              加载失败：{{ error }} <button class="underline" @click="retryLoad">重试</button>
             </td>
           </tr>
-          <tr v-else-if="loading && rows.length === 0">
-            <td colspan="10" class="px-3 py-16 text-center text-sm text-text-muted">加载中…</td>
-          </tr>
+          <template v-else-if="jumpSkeleton">
+            <LogSkeletonRow v-for="n in jumpSkeletonRows" :key="`jump-skeleton-${n}`" />
+          </template>
+          <template v-else-if="loading && rows.length === 0">
+            <LogSkeletonRow v-for="n in 8" :key="`initial-skeleton-${n}`" />
+          </template>
           <tr v-else-if="rows.length === 0">
             <td colspan="10" class="px-3 py-16 text-center text-sm text-text-muted">暂无数据</td>
           </tr>
-          <tr v-if="loading && rows.length > 0">
-            <td colspan="10" class="px-3 py-3 text-center text-xs text-text-muted">加载更早日志…</td>
-          </tr>
+          <template v-if="(skeletonPending || loading) && rows.length > 0">
+            <LogSkeletonRow v-for="n in APPEND_SKELETON_ROWS" :key="`append-skeleton-${n}`" />
+          </template>
 
           <tr
             v-for="row in rows"
@@ -748,10 +1229,36 @@ const POP_PRESET =
           </tr>
         </tbody>
       </table>
+        </div>
+      </div>
+
+      <div
+        ref="scrollbarTrack"
+        class="absolute z-20 w-2 cursor-pointer rounded-full bg-black/5 transition-opacity duration-200"
+        :class="
+          scrollbarVisible && (scrollbarHovered || scrollbarActive || scrollbarDragging)
+            ? 'opacity-100'
+            : 'pointer-events-none opacity-0'
+        "
+        :style="scrollbarTrackStyle"
+        aria-hidden="true"
+        @click.self="onTrackClick"
+      >
+        <div
+          ref="scrollbarThumb"
+          class="absolute inset-x-0.5 top-0 rounded-full bg-black/25 transition-colors hover:bg-black/40 active:bg-black/45"
+          :class="scrollbarDragging ? 'cursor-grabbing' : 'cursor-grab'"
+          :style="scrollbarThumbStyle"
+          @pointerdown.stop.prevent="onThumbPointerDown"
+          @pointermove="onThumbPointerMove"
+          @pointerup="onThumbPointerUp"
+          @pointercancel="onThumbPointerUp"
+        ></div>
+      </div>
     </div>
 
     <div class="shrink-0 text-center text-xs text-text-muted" aria-live="polite">
-      {{ loading ? '正在加载…' : hasMore ? '向上滚动加载更早日志' : rows.length ? '已加载全部日志' : '' }}
+      {{ jumpSkeleton || loading ? '正在加载…' : hasMore ? '向下滚动加载更多日志' : rows.length ? '已加载全部日志' : '' }}
     </div>
   </div>
 </template>

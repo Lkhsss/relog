@@ -27,12 +27,33 @@ pub async fn list_logs(
     let page = query.page();
     let size = query.size();
     let before_id = query.before_id();
+    let after_id = query.after_id();
     let offset = query.offset();
     let filter = RecordFilter::from(query);
 
     let database = state.db.clone();
     let response = tokio::task::spawn_blocking(move || {
-        if let Some(before_id) = before_id {
+        if let Some(after_id) = after_id {
+            let mut data = match after_id {
+                Some(id) => database.query_records_after_filtered(&filter, id, size)?,
+                None => database.query_records_before_filtered(&filter, None, size)?,
+            };
+            let has_more = after_id.is_some() && data.len() > size as usize;
+            data.truncate(size as usize);
+            data.reverse();
+            let next_cursor = Some(
+                data.last()
+                    .map_or(after_id.unwrap_or(0), |row| row.id)
+                    .to_string(),
+            );
+            let total = database.count_records_filtered(&filter)?;
+            Ok::<_, DatabaseError>(LogsResponse::Cursor {
+                total,
+                data,
+                has_more,
+                next_cursor,
+            })
+        } else if let Some(before_id) = before_id {
             let mut data = database.query_records_before_filtered(
                 &filter,
                 (before_id != 0).then_some(before_id),
@@ -45,7 +66,9 @@ pub async fn list_logs(
             } else {
                 None
             };
+            let total = database.count_records_filtered(&filter)?;
             Ok::<_, DatabaseError>(LogsResponse::Cursor {
+                total,
                 data,
                 has_more,
                 next_cursor,

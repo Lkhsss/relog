@@ -245,7 +245,14 @@ impl LogDatabase {
         limit: u32,
         offset: u32,
     ) -> DbResult<Vec<StoredRecord>> {
-        self.select_records(filter, normalize_limit(limit), Some(offset), None)
+        self.select_records_ordered(
+            filter,
+            normalize_limit(limit),
+            Some(offset),
+            None,
+            "<",
+            SELECT_LOGS_ORDER_SQL,
+        )
     }
 
     /// 查询一批日志，多取一条以判断是否还有更旧的匹配记录。
@@ -255,32 +262,58 @@ impl LogDatabase {
         before_id: Option<i64>,
         size: u32,
     ) -> DbResult<Vec<StoredRecord>> {
-        self.select_records(filter, normalize_limit(size) + 1, None, before_id)
+        self.select_records_ordered(
+            filter,
+            normalize_limit(size) + 1,
+            None,
+            before_id,
+            "<",
+            SELECT_LOGS_CURSOR_ORDER_SQL,
+        )
     }
 
-    fn select_records(
+    /// 查询指定 ID 之后（更新）的日志，按 ID 正序返回。
+    pub fn query_records_after_filtered(
+        &self,
+        filter: &RecordFilter,
+        after_id: i64,
+        size: u32,
+    ) -> DbResult<Vec<StoredRecord>> {
+        self.select_records_ordered(
+            filter,
+            normalize_limit(size) + 1,
+            None,
+            Some(after_id),
+            ">",
+            SELECT_LOGS_AFTER_ORDER_SQL,
+        )
+    }
+
+    fn select_records_ordered(
         &self,
         filter: &RecordFilter,
         limit: u32,
         offset: Option<u32>,
-        before_id: Option<i64>,
+        cursor: Option<i64>,
+        comparison: &str,
+        order: &str,
     ) -> DbResult<Vec<StoredRecord>> {
         let (mut where_clause, mut query_params) = build_filter_clause(filter);
-        if let Some(before_id) = before_id {
-            where_clause.push_str(if where_clause.is_empty() {
-                "WHERE id < ?"
+        if let Some(cursor) = cursor {
+            if where_clause.is_empty() {
+                where_clause.push_str("WHERE ");
             } else {
-                " AND id < ?"
-            });
-            query_params.push(Box::new(before_id));
+                where_clause.push_str(" AND ");
+            }
+            where_clause.push_str("id ");
+            where_clause.push_str(comparison);
+            where_clause.push_str(" ?");
+            query_params.push(Box::new(cursor));
         }
         query_params.push(Box::new(i64::from(limit)));
-        let order = if let Some(offset) = offset {
+        if let Some(offset) = offset {
             query_params.push(Box::new(i64::from(offset)));
-            SELECT_LOGS_ORDER_SQL
-        } else {
-            SELECT_LOGS_CURSOR_ORDER_SQL
-        };
+        }
 
         let sql = format!("{SELECT_LOGS_BASE_SQL}\n{where_clause}\n{order}");
         let connection = self.connection()?;
